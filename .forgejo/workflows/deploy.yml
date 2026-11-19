@@ -11,7 +11,7 @@ concurrency:
 
 jobs:
   deploy:
-    runs-on: docker
+    runs-on: docker-build
     strategy:
       fail-fast: false
       matrix:
