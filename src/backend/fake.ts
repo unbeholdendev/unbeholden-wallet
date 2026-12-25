@@ -50,13 +50,15 @@ const PARSE = {
   disableScriptCheck: true,
 };
 
-type Block = { transactions: Uint8Array[]; nonce: number };
-type Known = {
-  raw: Uint8Array;
-  tx: Transaction;
-  txid: string;
-  height: number | null;
-};
+type Parsed = { raw: Uint8Array; tx: Transaction; txid: string };
+type Known = Parsed & { height: number | null };
+type MinedHeader = { header: Uint8Array; hash: Uint8Array; children: Map<string, MinedHeader> };
+type Block = { transactions: Parsed[]; mined: MinedHeader };
+
+function parse(raw: Uint8Array): Parsed {
+  const tx = Transaction.fromRaw(raw, PARSE);
+  return { raw, tx, txid: tx.id };
+}
 
 /**
  * Nothing here verifies the merkle root, so it is a stand-in rather than a
@@ -79,6 +81,23 @@ function buildHeader(previous: Uint8Array, txids: string[], height: number, nonc
   return header;
 }
 
+const NO_PARENT: MinedHeader = { header: new Uint8Array(80), hash: new Uint8Array(32), children: new Map() };
+
+/**
+ * The header on top of `parent`, hashed once however many fakes serve it.
+ * The key is everything else a header is built from.
+ */
+function mine(parent: MinedHeader, txids: string[], height: number, nonce: number): MinedHeader {
+  const key = `${height}:${nonce}:${txids}`;
+  let mined = parent.children.get(key);
+  if (!mined) {
+    const header = buildHeader(parent.hash, txids, height, nonce);
+    mined = { header, hash: sha256x2(header), children: new Map() };
+    parent.children.set(key, mined);
+  }
+  return mined;
+}
+
 function digest(entries: HistoryEntry[] | undefined): string {
   return (entries ?? []).map((entry) => `${entry.txid}:${entry.height}:${entry.unconfirmedParents}`).join("|");
 }
@@ -88,16 +107,12 @@ export function fakeBackend(fixture: Partial<Fixture> = {}): FakeBackend {
   const startHeight = fixture.startHeight ?? 0;
   const feeHistogram = fixture.feeHistogram ?? [];
   const failure = fixture.failure ?? null;
-  const mempool = [...(fixture.mempool ?? [])];
+  const mempool = (fixture.mempool ?? []).map(parse);
 
   let nonce = 0;
-  let blocks: Block[] = (fixture.blocks?.length ? fixture.blocks : [[]]).map((transactions) => ({
-    transactions,
-    nonce: nonce++,
-  }));
+  let blocks = extend([], fixture.blocks?.length ? fixture.blocks : [[]]);
 
   let connected = false;
-  let headers: Uint8Array[] = [];
   let known = new Map<string, Known>();
   let histories = new Map<string, HistoryEntry[]>();
   const headerListeners = new Set<(tip: BlockHeader) => void>();
@@ -106,10 +121,15 @@ export function fakeBackend(fixture: Partial<Fixture> = {}): FakeBackend {
     notify: (scriptHash: string) => void;
   }>();
 
-  function register(raw: Uint8Array, height: number | null): string {
-    const tx = Transaction.fromRaw(raw, PARSE);
-    known.set(tx.id, { raw, tx, txid: tx.id, height });
-    return tx.id;
+  function extend(chain: Block[], added: Uint8Array[][]): Block[] {
+    const extended = [...chain];
+    for (const raws of added) {
+      const transactions = raws.map(parse);
+      const txids = transactions.map(({ txid }) => txid);
+      const parent = extended.at(-1)?.mined ?? NO_PARENT;
+      extended.push({ transactions, mined: mine(parent, txids, startHeight + extended.length, nonce++) });
+    }
+    return extended;
   }
 
   function attribute({ tx, txid, height }: Known): void {
@@ -135,16 +155,11 @@ export function fakeBackend(fixture: Partial<Fixture> = {}): FakeBackend {
   function reindex(): void {
     known = new Map();
     histories = new Map();
-    headers = [];
-    let previous = new Uint8Array(32);
-    blocks.forEach((block, i) => {
-      const txids = block.transactions.map((raw) => register(raw, startHeight + i));
-      const header = buildHeader(previous, txids, startHeight + i, block.nonce);
-      headers.push(header);
-      previous = sha256x2(header);
+    blocks.forEach(({ transactions }, i) => {
+      for (const parsed of transactions) known.set(parsed.txid, { ...parsed, height: startHeight + i });
     });
-    for (const raw of mempool) {
-      if (!known.has(Transaction.fromRaw(raw, PARSE).id)) register(raw, null);
+    for (const parsed of mempool) {
+      if (!known.has(parsed.txid)) known.set(parsed.txid, { ...parsed, height: null });
     }
     // A mempool transaction can reach a server before the one it spends, so
     // nothing is attributed until every transaction is known.
@@ -152,12 +167,13 @@ export function fakeBackend(fixture: Partial<Fixture> = {}): FakeBackend {
   }
 
   function tip(): BlockHeader {
-    return { height: startHeight + blocks.length - 1, header: headers.at(-1)! };
+    return { height: startHeight + blocks.length - 1, header: blocks.at(-1)!.mined.header };
   }
 
-  function update(): void {
+  function update(next: Block[]): void {
     const before = histories;
-    const beforeTip = headers.at(-1)!;
+    const beforeTip = tip().header;
+    blocks = next;
     reindex();
     if (!connected) return;
     if (hex.encode(tip().header) !== hex.encode(beforeTip)) {
@@ -227,7 +243,7 @@ export function fakeBackend(fixture: Partial<Fixture> = {}): FakeBackend {
     async blockHeaders(heights) {
       requireConnection();
       return heights.map((height) => {
-        const header = headers[height - startHeight];
+        const header = blocks[height - startHeight]?.mined.header;
         if (!header) throw new Error(`No block at height ${height}`);
         return header;
       });
@@ -288,21 +304,16 @@ export function fakeBackend(fixture: Partial<Fixture> = {}): FakeBackend {
     },
 
     addBlock(transactions) {
-      blocks.push({ transactions, nonce: nonce++ });
-      update();
+      update(extend(blocks, [transactions]));
     },
 
     reorg(height, replacements) {
-      blocks = blocks.slice(0, Math.max(0, height - startHeight));
-      for (const transactions of replacements) {
-        blocks.push({ transactions, nonce: nonce++ });
-      }
-      update();
+      update(extend(blocks.slice(0, Math.max(0, height - startHeight)), replacements));
     },
 
     addToMempool(transaction) {
-      mempool.push(transaction);
-      update();
+      mempool.push(parse(transaction));
+      update(blocks);
     },
   };
 

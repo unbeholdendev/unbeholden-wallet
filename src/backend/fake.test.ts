@@ -258,6 +258,30 @@ describe.each(SERVERS)("moving the chain, served by %s", (_, serve) => {
 
     expect(hex.encode((await backend.chainTip()).header)).not.toBe(hex.encode(before.header));
   });
+
+  it("returns a mined transaction to the mempool when a reorg drops its block", async () => {
+    const backend = await wallet(serve);
+    const child = transaction([{ txid: txid(spend), index: 1 }], [{ script: OTHER, amount: 30_000n }]);
+    const lastChangeEntry = async () => (await backend.history([scriptHash(CHANGE)]))[0]!.at(-1)!;
+    backend.addToMempool(child);
+    backend.addBlock([child]);
+    expect(await lastChangeEntry()).toEqual({ txid: txid(child), height: 102, unconfirmedParents: false });
+
+    backend.reorg(102, [[]]);
+    expect(await lastChangeEntry()).toEqual({ txid: txid(child), height: null, unconfirmedParents: false });
+  });
+
+  it("gives equal chains equal headers, until their blocks differ", async () => {
+    const [one, other] = [await wallet(serve), await wallet(serve)];
+    expect(await one.chainTip()).toEqual(await other.chainTip());
+
+    one.addBlock([]);
+    other.addBlock([transaction([{ txid: txid(spend), index: 1 }], [{ script: OTHER, amount: 30_000n }])]);
+    const [tip, otherTip] = [await one.chainTip(), await other.chainTip()];
+    expect(tip.height).toBe(otherTip.height);
+    expect(previousHash(tip.header)).toBe(previousHash(otherTip.header));
+    expect(blockHash(tip.header)).not.toBe(blockHash(otherTip.header));
+  });
 });
 
 describe("subscriptions", () => {
