@@ -78,8 +78,25 @@ export default defineConfig(({ mode }) => ({
   build: { outDir: mode === "demo" ? "dist-demo" : "dist" },
   preview: { host: "0.0.0.0", headers: { "Content-Security-Policy": csp(mode) } },
   test: {
-    environment: "jsdom",
-    setupFiles: ["./src/vitest.setup.ts"],
-    include: ["src/**/*.test.{ts,tsx}", "container/**/*.test.ts"],
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: "node",
+          environment: "node",
+          setupFiles: ["fake-indexeddb/auto"],
+          include: ["src/**/*.test.ts", "container/**/*.test.ts"],
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: "dom",
+          environment: "jsdom",
+          setupFiles: ["fake-indexeddb/auto", "./src/vitest.setup.ts"],
+          include: ["src/**/*.test.tsx"],
+        },
+      },
+    ],
   },
 }));

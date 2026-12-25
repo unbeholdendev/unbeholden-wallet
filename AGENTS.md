@@ -18,6 +18,9 @@ serving https.
 Not `bun test`: that is Bun's own runner, which ignores the Vitest config and
 so never loads the `fake-indexeddb` setup.
 
+A `.test.ts` runs in plain Node, a `.test.tsx` in jsdom. A test that needs a DOM
+is a `.test.tsx`.
+
 The CSP has no `unsafe-inline`, and it is injected into the built HTML only,
 because the dev server's React refresh preamble is inline. So: no `style={{…}}`
 attributes, style them with Tailwind classes. An inline style works in dev and
