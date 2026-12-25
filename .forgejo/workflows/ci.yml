@@ -16,14 +16,14 @@ jobs:
       - run: bunx biome ci .
       - run: bun run typecheck
       - run: bun run test
-      - run: bun run build
+      - run: bunx vite build
       - name: Second build is byte-identical
         run: |
           bun run --silent hashes > ../hashes-1.txt
           rm -rf dist
-          bun run build
+          bunx vite build
           bun run --silent hashes | diff ../hashes-1.txt -
-      - run: bun run build:demo
+      - run: bunx vite build --mode demo
       - name: The wallet build holds no demo code
         run: "! grep -rq 'Kraken withdrawal' dist"
       - run: bun install --frozen-lockfile && bun --bun run build
