@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Amount } from "../app/amount";
+import { useConnection } from "../app/connection";
 import { useReceiveSkips, useWallet, useWalletSnapshot } from "../app/session";
 import { useUnit, useVault } from "../app/vault";
 import type { WalletSnapshot } from "../core/wallet";
@@ -95,6 +96,7 @@ export function Receive() {
   const snapshot = useWalletSnapshot();
   const skips = useReceiveSkips();
   const { vault } = useVault();
+  const { connection } = useConnection();
   const toast = useToast();
   const {
     record: { id },
@@ -113,13 +115,19 @@ export function Receive() {
     );
   }, [vault, id]);
   if (!snapshot) return <Opening title="Receive" />;
-  // Before the first sync this wallet cannot know which addresses have been paid.
-  const ready = snapshot.tip !== null && snapshot.progress?.stage !== "history";
+  // Until a sync finishes this wallet cannot know which addresses have been paid.
+  const ready = snapshot.tip !== null && !snapshot.progress && !snapshot.error;
   if (!ready)
     return (
       <div className="grid content-start gap-2">
         <h1 className="m-0 text-xl font-bold">Receive</h1>
-        <p className="m-0 text-ink-3">Checking which addresses have been paid, so as not to show you a used one.</p>
+        <p className="m-0 text-ink-3">
+          {snapshot.progress || (!snapshot.error && ["connected", "connecting"].includes(connection.phase))
+            ? "Checking which addresses have been paid, so as not to show you a used one."
+            : snapshot.error
+              ? `The last sync failed. ${snapshot.error}`
+              : "Not connected to your server, so there's no telling which addresses have been paid."}
+        </p>
       </div>
     );
 

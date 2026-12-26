@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useConnection } from "../app/connection";
+import { precheck, useConnection } from "../app/connection";
 import { FiatControl } from "../app/fiat";
 import { IDLE_DEFAULT_MINUTES, useVault } from "../app/vault";
 import { APP_VERSION } from "../pwa/register";
@@ -28,8 +28,22 @@ const persistenceText = {
 };
 
 export function Settings() {
-  const { settings, saveSettings, lock, passphrase, persistence } = useVault();
-  const { connection } = useConnection();
+  const { settings, restoredServer, approveRestoredServer, saveSettings, lock, passphrase, persistence } = useVault();
+  const { connection, connect } = useConnection();
+  const [approving, setApproving] = useState(false);
+  const [serverError, setServerError] = useState<string | null>(null);
+  const approve = async () => {
+    setApproving(true);
+    setServerError(null);
+    try {
+      const server = await approveRestoredServer();
+      if (server) await connect(server);
+    } catch (error) {
+      setServerError((error as Error).message);
+    } finally {
+      setApproving(false);
+    }
+  };
   const [destroying, setDestroying] = useState(false);
   const status = persistence && persistenceText[persistence];
 
@@ -39,6 +53,22 @@ export function Settings() {
       <div className="grid content-start gap-6">
         <Panel title="Server" aside={connection.phase === "connected" ? "Connected" : "Not connected"}>
           <p className="m-0 font-mono text-[0.86em] break-all">{settings.server ?? "None yet"}</p>
+          {!settings.server && restoredServer && (
+            <>
+              <p className="m-0 text-sm text-ink-2">Server from your backup. Check the address before connecting.</p>
+              <p className="m-0 font-mono text-[0.86em] break-all">{restoredServer}</p>
+              {precheck(restoredServer) ? (
+                <Notice tone="warn">
+                  This address cannot be used here. Enter a server address on the connection screen.
+                </Notice>
+              ) : (
+                <Button className="justify-self-start" disabled={approving} onClick={approve}>
+                  Approve and connect
+                </Button>
+              )}
+              {serverError && <Notice tone="bad">{serverError}</Notice>}
+            </>
+          )}
           <a className={linkClass} href="#/connect">
             Change server or see the connection
           </a>

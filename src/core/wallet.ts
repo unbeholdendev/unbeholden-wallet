@@ -36,8 +36,8 @@ export type WalletSession = {
   use(backend: WalletBackend | null): void;
   /** Resolves once no sync is running. */
   settled(): Promise<void>;
-  /** Checks `count` more addresses on each chain, keeps them only up to the gap past any found used, and returns how many were found used. */
-  scanDeeper(count?: number): Promise<number>;
+  /** Checks `count` more addresses on each chain, keeps them only up to the gap past any found used, and returns how many were found used, or null if it did not finish. */
+  scanDeeper(count?: number): Promise<number | null>;
   /** An empty or null label removes it. */
   setLabel(type: LabelType, ref: string, label: string | null): Promise<void>;
   setFrozen(coin: { txid: string; vout: number }, frozen: boolean): Promise<void>;
@@ -106,16 +106,7 @@ export async function openWallet(
     getSnapshot: () => snapshot,
     refresh: sync.refresh,
     settled: sync.settled,
-    async scanDeeper(count = 100) {
-      const lengths = cache.state.addresses.map((l) => l.length);
-      const used = () => cache.hashes().filter((h) => cache.state.histories[h]).length;
-      const before = used();
-      await sync.check(cache.extend(Math.max(...lengths) + count));
-      cache.trim(lengths);
-      await cache.persist();
-      rebuild();
-      return used() - before;
-    },
+    scanDeeper: (count = 100) => sync.scanDeeper(count),
     setLabel: notes.setLabel,
     setFrozen: notes.setFrozen,
     setKyc: notes.setKyc,

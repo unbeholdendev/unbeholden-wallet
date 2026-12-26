@@ -2,7 +2,7 @@ import { hex } from "@scure/base";
 import { Transaction } from "@scure/btc-signer";
 import { p2wpkh } from "@scure/btc-signer/payment.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { WalletBackend } from "../backend/backend";
+import { scriptHash, type WalletBackend } from "../backend/backend";
 import { type FakeBackend, fakeBackend, fakeEsplora } from "../backend/fake";
 import { createVault, destroyVault, type Vault } from "../vault/vault";
 import { derivePublicKeys } from "../wallet/derive";
@@ -11,7 +11,7 @@ import { selectCoins } from "../wallet/select";
 import { BIP84_ZPUB, BIP86_XPUB } from "../wallet/vectors";
 import { parseBip329 } from "./bip329";
 import { openWallet, type WalletSession, type WalletSnapshot } from "./wallet";
-import { createWallet, deleteWallet, getSettings, listWallets, renameWallet, saveSettings } from "./wallets";
+import { createWallet, deleteWallet, getSettings, listWallets, renameWallet, saveSettings, vaultKey } from "./wallets";
 
 const CHEAP = { m: 8, t: 1, p: 1 };
 const PARSE = {
@@ -140,6 +140,14 @@ async function open(backend: WalletBackend, id = walletId, now = () => 1234) {
   return session;
 }
 
+function gate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 /** The 50,000 sat coin `pay2` paid to receive address 1. */
 const received = (s: WalletSnapshot) => s.coins.find((c) => c.txid === id(pay2))!;
 
@@ -195,6 +203,7 @@ describe.each(SERVERS)("a wallet with a known history, served by %s", (_, serve)
   it("knows which addresses are used and which receive address is next", async () => {
     const { addresses, nextReceive } = (await open(withMempool(serve))).getSnapshot();
     expect(addresses.receive.slice(0, 5).map((a) => a.used)).toEqual([true, true, true, true, false]);
+    expect(addresses.receive[0]?.txCount).toBe(2);
     expect(addresses.change.slice(0, 3).map((a) => a.txCount)).toEqual([2, 1, 0]);
     expect(nextReceive).toMatchObject({ index: 4, path: "m/84h/0h/0h/0/4", used: false });
     expect(addresses.receive.length).toBeGreaterThanOrEqual(24);
@@ -239,7 +248,8 @@ describe.each(SERVERS)("scanning, served by %s", (_, serve) => {
     backend.addBlock([pay3]);
     const busy = counting(backend);
     const session = await open(busy.backend);
-    expect(busy.calls.history).toHaveLength(1);
+    expect(busy.calls.history).toHaveLength(2);
+    expect(busy.calls.history![1]).toEqual([[scriptHash(mine(0, 24))]]);
     expect(busy.calls.transactions).toEqual([[[id(pay3)]]]);
     expect(busy.calls.blockHeaders).toEqual([[[104]]]);
     expect(session.getSnapshot().balance.confirmed).toBe(80_000);
@@ -272,7 +282,10 @@ describe.each(SERVERS)("scanning, served by %s", (_, serve) => {
     const sizes = (calls.history ?? []).map((args) => (args[0] as string[]).length);
     console.log("500-transaction first sync", { ms, batches, historyBatchSizes: sizes });
     expect(session.getSnapshot().transactions).toHaveLength(500);
-    expect(calls.transactions).toHaveLength(2);
+    const fetched = (calls.transactions ?? []).flatMap(([txids]) => txids as string[]);
+    expect(fetched).toHaveLength(501);
+    expect(new Set(fetched)).toEqual(new Set([FAUCET, ...payments.map(id)]));
+    expect(calls.transactions!.length).toBeLessThanOrEqual(calls.history!.length + 1);
     expect(calls.blockHeaders).toHaveLength(1);
     expect(calls.history!.length).toBeLessThanOrEqual(8);
   }, 60_000);
@@ -313,6 +326,7 @@ describe("staying current", () => {
 
   it("polls an address outside the subscribed window on the next block", async () => {
     const backend = chain();
+    (await open(backend)).close();
     const session = await open(backend);
     const reuse = tx([[id(faucet), 6]], [[mine(0, 0), 3_000]]);
 
@@ -376,10 +390,156 @@ describe("staying current", () => {
     ]);
   });
 
+  it("rejects an unrelated history before querying any further addresses", async () => {
+    const backend = chain();
+    const hash = scriptHash(mine(0, 19));
+    const reported = counting({
+      ...backend,
+      async history(hashes) {
+        const histories = await backend.history(hashes);
+        return histories.map((entries, i) =>
+          hashes[i] === hash ? [{ txid: id(pay1), height: 101, unconfirmedParents: false }] : entries,
+        );
+      },
+    });
+    const session = await open(reported.backend);
+    expect(reported.calls.history).toHaveLength(1);
+    expect(session.getSnapshot().error).toMatch(/does not touch/);
+    expect(session.getSnapshot().transactions).toEqual([]);
+  });
+
+  it("stops automatic discovery at its address budget and can continue on refresh", async () => {
+    const payments = tx(
+      [[FAUCET, 0]],
+      Array.from({ length: 1_045 }, (_, i) => [mine(0, i), 500]),
+    );
+    const { backend, calls } = counting(fakeBackend({ startHeight: 100, blocks: [[faucet], [payments]] }));
+    const session = await open(backend);
+    expect(session.getSnapshot().error).toEqual(expect.stringMatching(/address discovery limit/i));
+    const queried = (calls.history ?? []).reduce((n, [hashes]) => n + (hashes as string[]).length, 0);
+    expect(queried).toBeLessThanOrEqual(1_064);
+
+    await session.refresh();
+    expect(session.getSnapshot().error).toBeNull();
+    expect(session.getSnapshot().nextReceive.index).toBe(1_045);
+  }, 60_000);
+
+  describe("when discovery stops at its budget", () => {
+    const paying = (from: number, count: number) =>
+      tx(
+        [[FAUCET, 0]],
+        Array.from({ length: count }, (_, i) => [mine(0, from + i), 500]),
+      );
+    const serving = (...payments: Uint8Array[]) =>
+      fakeBackend({ startHeight: 100, blocks: [[faucet], ...payments.map((raw) => [raw])] });
+
+    it("shows nothing of the unfinished scan, even after an edit or a reopen", async () => {
+      const session = await open(serving(paying(0, 1_045)));
+      expect(session.getSnapshot().error).toMatch(/discovery limit/i);
+      await session.setLabel("addr", session.getSnapshot().addresses.receive[0]!.address, "Rent");
+      expect(session.getSnapshot()).toMatchObject({ tip: null, coins: [], nextReceive: { index: 0 } });
+    }, 60_000);
+
+    it("keeps the last complete view when a deeper scan fails, and finishes on the next one", async () => {
+      const session = await open(serving(paying(20, 1_125)));
+      const before = session.getSnapshot();
+      expect(before).toMatchObject({ error: null, coins: [], nextReceive: { index: 0 } });
+
+      await session.scanDeeper(100);
+      expect(session.getSnapshot().error).toMatch(/discovery limit/i);
+      expect(session.getSnapshot()).toMatchObject({ coins: [], nextReceive: { index: 0 } });
+      expect(session.getSnapshot().addresses.receive).toHaveLength(before.addresses.receive.length);
+      const offline = await openWallet(vault, walletId, null);
+      sessions.push(offline);
+      expect(offline.getSnapshot()).toMatchObject({ coins: [], nextReceive: { index: 0 } });
+
+      expect(await session.scanDeeper(100)).toBe(1_125);
+      expect(session.getSnapshot()).toMatchObject({ error: null, nextReceive: { index: 1_145 } });
+    }, 60_000);
+
+    it("does not resume because the server sent a block", async () => {
+      const backend = serving(paying(0, 1_045));
+      const session = await open(backend);
+      backend.addBlock([]);
+      await session.settled();
+      expect(session.getSnapshot().error).toMatch(/discovery limit/i);
+      expect(session.getSnapshot().coins).toEqual([]);
+      await session.refresh();
+      expect(session.getSnapshot()).toMatchObject({ error: null, nextReceive: { index: 1_045 } });
+    }, 60_000);
+  });
+
+  it("starts a deeper scan only once the running sync has found every address in its own gap", async () => {
+    const backend = fakeBackend({
+      startHeight: 100,
+      blocks: [[faucet], [tx([[FAUCET, 0]], [[mine(0, 15), 500]])], [tx([[FAUCET, 1]], [[mine(0, 30), 500]])]],
+    });
+    await backend.connect();
+    const { history } = backend;
+    const asked = gate();
+    const answer = gate();
+    backend.history = async (hashes) => {
+      asked.resolve();
+      await answer.promise;
+      if (hashes.includes(scriptHash(mine(0, 120)))) throw new Error("The server went away");
+      return history(hashes);
+    };
+    const session = await openWallet(vault, walletId, backend);
+    sessions.push(session);
+    await asked.promise;
+    const scan = session.scanDeeper(100);
+    answer.resolve();
+    expect(await scan).toBeNull();
+    expect(session.getSnapshot()).toMatchObject({ error: "The server went away", nextReceive: { index: 31 } });
+    expect(coinsOf(session.getSnapshot())).toHaveLength(2);
+  });
+
+  it("does not call a deeper scan finished when there is no server", async () => {
+    const session = await open(chain());
+    const { receive } = session.getSnapshot().addresses;
+    session.use(null);
+    expect(await session.scanDeeper(10)).toBeNull();
+    expect(session.getSnapshot().addresses.receive).toHaveLength(receive.length);
+  });
+
+  it("keeps a transaction broadcast while a sync is running", async () => {
+    const backend = chain();
+    const session = await open(backend);
+    const outgoing = tx([[id(pay2), 0]], [[mine(1, 1), 49_000]]);
+    const { blockHeaders } = backend;
+    const asked = gate();
+    const answer = gate();
+    backend.blockHeaders = async (heights) => {
+      asked.resolve();
+      await answer.promise;
+      return blockHeaders(heights);
+    };
+    backend.addBlock([
+      tx(
+        [[FAUCET, 9]],
+        [
+          [mine(0, 1), 7_000],
+          [mine(1, 1), 8_000],
+        ],
+      ),
+    ]);
+    await asked.promise;
+    await session.addTransaction(outgoing);
+    answer.resolve();
+    await session.settled();
+    expect(coinsOf(session.getSnapshot())).toEqual([
+      ["0/1", 7_000, "confirmed"],
+      ["1/0", 39_000, "confirmed"],
+      ["1/1", 49_000, "own-change"],
+      ["1/1", 8_000, "confirmed"],
+    ]);
+  });
+
   it("refuses a transaction the server sends under another txid", async () => {
     const backend = chain();
-    const lying = { ...backend, transactions: async (txids: string[]) => txids.map(() => pay1) } as WalletBackend;
-    const session = await open(lying);
+    const reported = counting({ ...backend, transactions: async (txids) => txids.map(() => pay1) });
+    const session = await open(reported.backend);
+    expect(reported.calls.history).toHaveLength(1);
     expect(session.getSnapshot()).toMatchObject({ error: expect.stringMatching(/different transaction/) });
     expect(session.getSnapshot().coins).toEqual([]);
   });
@@ -405,11 +565,238 @@ describe("reorgs", () => {
     expect(session.getSnapshot().reorg).toBeNull();
   });
 
+  it("keeps the last complete view until the sync after a reorg finishes", async () => {
+    const backend = chain();
+    const session = await open(backend);
+    const before = coinsOf(session.getSnapshot());
+    const { history } = backend;
+    backend.history = async () => {
+      throw new Error("The server went away");
+    };
+    backend.reorg(103, [[replacement], []]);
+    await session.settled();
+    expect(session.getSnapshot()).toMatchObject({ error: "The server went away", reorg: null, tip: { height: 103 } });
+    await session.setLabel("tx", id(pay1), "Rent");
+    expect(coinsOf(session.getSnapshot())).toEqual(before);
+
+    backend.history = history;
+    await session.refresh();
+    expectRecovered(session.getSnapshot());
+  });
+
+  it("says so even when saving the new history fails", async () => {
+    const backend = chain();
+    const session = await open(backend);
+    vi.spyOn(vault, "put").mockRejectedValueOnce(new Error("disk full"));
+    backend.reorg(103, [[replacement], []]);
+    await session.settled();
+    expect(session.getSnapshot().error).toBe("disk full");
+    await session.refresh();
+    expect(session.getSnapshot().error).toBeNull();
+    expectRecovered(session.getSnapshot());
+  });
+
   it("notices a reorg that happened while closed", async () => {
     const backend = chain();
     (await open(backend)).close();
     backend.reorg(103, [[replacement]]);
     expectRecovered((await open(backend)).getSnapshot());
+  });
+});
+
+describe.each(SERVERS)("a payment arriving as addresses are subscribed, served by %s", (_, serve) => {
+  it.each([
+    ["before the first history request", 1, 5],
+    ["after discovery widens the gap", 2, 21],
+  ])("is shown when it arrives %s", async (_, call, index) => {
+    const backend = chain(serve);
+    const { subscribeScriptHashes } = backend;
+    const payment = tx([[FAUCET, 5]], [[mine(0, index), 12_000]]);
+    let calls = 0;
+    backend.subscribeScriptHashes = async (hashes, listener) => {
+      if (++calls === call) backend.addToMempool(payment);
+      return subscribeScriptHashes(hashes, listener);
+    };
+    const session = await open(backend);
+    expect(session.getSnapshot().coins.map((c) => c.txid)).toContain(id(payment));
+    expect(session.getSnapshot().nextReceive.index).toBe(index + 1);
+  });
+});
+
+describe("sync interrupted", () => {
+  const payment = tx([[FAUCET, 5]], [[mine(0, 5), 12_000]]);
+  const shown = (s: WalletSession) => s.getSnapshot().coins.map((c) => c.txid);
+
+  it("subscribes again after a subscription fails", async () => {
+    const backend = chain();
+    vi.spyOn(backend, "subscribeScriptHashes").mockRejectedValueOnce(new Error("The server went away"));
+    const session = await open(backend);
+    expect(session.getSnapshot().error).toBe("The server went away");
+    await session.refresh();
+
+    backend.addToMempool(payment);
+    await session.settled();
+    expect(shown(session)).toContain(id(payment));
+  });
+
+  async function switching(method: "chainTip" | "history" | "subscribeScriptHashes") {
+    const first = chain();
+    const second = chain();
+    await first.connect();
+    await second.connect();
+    const real = first[method] as (...args: unknown[]) => Promise<never>;
+    const asked = gate();
+    const answer = gate();
+    first[method] = async (...args: unknown[]) => {
+      asked.resolve();
+      await answer.promise;
+      return real(...args);
+    };
+    const session = await openWallet(vault, walletId, first);
+    sessions.push(session);
+    await asked.promise;
+    return { first, second, session, answer: answer.resolve };
+  }
+
+  const idle = (s: WalletSession) => vi.waitFor(() => expect(s.getSnapshot().progress).toBeNull());
+
+  it("follows the new server's blocks after a switch while the tip is unanswered", async () => {
+    const { second, session, answer } = await switching("chainTip");
+    second.addBlock([]);
+    session.use(second);
+    answer();
+    await idle(session);
+    expect(session.getSnapshot().tip?.height).toBe(104);
+
+    second.addBlock([payment]);
+    await vi.waitFor(() => expect(shown(session)).toContain(id(payment)));
+  });
+
+  it("subscribes on the new server before asking it for history when the old one is still subscribing", async () => {
+    const { second, session, answer } = await switching("subscribeScriptHashes");
+    const subscribe = vi.spyOn(second, "subscribeScriptHashes");
+    const history = vi.spyOn(second, "history");
+    session.use(second);
+    answer();
+    await idle(session);
+    expect(subscribe.mock.invocationCallOrder[0]).toBeLessThan(history.mock.invocationCallOrder[0]!);
+  });
+
+  it("goes on syncing after disconnecting and switching while history is unanswered", async () => {
+    const { second, session, answer } = await switching("history");
+    session.use(null);
+    session.use(second);
+    answer();
+    await idle(session);
+
+    second.addBlock([payment]);
+    await vi.waitFor(() => expect(shown(session)).toContain(id(payment)));
+
+    const history = vi.spyOn(second, "history");
+    await session.refresh();
+    expect(history).toHaveBeenCalled();
+  });
+
+  it.each(["chainTip", "history", "subscribeScriptHashes"] as const)(
+    "syncs on the new server, without the old one's error, when the old one's %s fails after a switch",
+    async (method) => {
+      const { first, second, session, answer } = await switching(method);
+      const errors = new Set<string | null>();
+      session.subscribe(() => errors.add(session.getSnapshot().error));
+      second.addBlock([]);
+      session.use(second);
+      first.close();
+      answer();
+      await session.refresh();
+      expect(session.getSnapshot().tip?.height).toBe(104);
+      expect([...errors]).toEqual([null]);
+
+      second.addBlock([payment]);
+      await vi.waitFor(() => expect(shown(session)).toContain(id(payment)));
+    },
+  );
+
+  it("takes the new server's tip after a switch, not a block the old one had just announced", async () => {
+    const { first, second, session, answer } = await switching("history");
+    first.addBlock([]);
+    session.use(second);
+    answer();
+    await idle(session);
+    expect(session.getSnapshot().tip?.height).toBe(103);
+  });
+
+  it("keeps a block announced while the tip is unanswered", async () => {
+    const backend = chain();
+    await backend.connect();
+    const { chainTip } = backend;
+    vi.spyOn(backend, "chainTip").mockImplementationOnce(async () => {
+      const before = await chainTip();
+      backend.addBlock([payment]);
+      return before;
+    });
+    const session = await open(backend);
+    expect(session.getSnapshot().tip?.height).toBe(104);
+    expect(session.getSnapshot().reorg).toBeNull();
+  });
+});
+
+describe("saving raw transactions", () => {
+  async function reopened() {
+    const offline = await openWallet(vault, walletId, null);
+    sessions.push(offline);
+    return offline.getSnapshot();
+  }
+
+  it("keeps one stored while the others are being written", async () => {
+    const backend = chain();
+    const session = await open(backend);
+    const put = vault.put.bind(vault);
+    const writing = gate();
+    const written = gate();
+    let held = false;
+    vi.spyOn(vault, "put").mockImplementation(async (name, value) => {
+      await put(name, value);
+      if (held || name !== vaultKey.cache(walletId).txs) return;
+      held = true;
+      writing.resolve();
+      await written.promise;
+    });
+    const added = session.addTransaction(tx([[id(pay2), 0]], [[mine(1, 1), 49_000]]));
+    await writing.promise;
+
+    const { blockHeaders } = backend;
+    const asked = gate();
+    const answer = gate();
+    backend.blockHeaders = async (heights) => {
+      asked.resolve();
+      await answer.promise;
+      return blockHeaders(heights);
+    };
+    backend.addBlock([tx([[FAUCET, 9]], [[mine(0, 2), 7_000]])]);
+    await asked.promise;
+    written.resolve();
+    await added;
+    answer.resolve();
+    await session.settled();
+
+    expect((await reopened()).balance).toEqual(session.getSnapshot().balance);
+  });
+
+  it("writes them again after a failed write", async () => {
+    const put = vault.put.bind(vault);
+    let failed = false;
+    vi.spyOn(vault, "put").mockImplementation(async (name, value) => {
+      if (!failed && name === vaultKey.cache(walletId).txs) {
+        failed = true;
+        throw new Error("disk full");
+      }
+      return put(name, value);
+    });
+    const session = await open(chain());
+    expect(session.getSnapshot().error).toBe("disk full");
+    await session.refresh();
+
+    expect((await reopened()).balance).toEqual(session.getSnapshot().balance);
   });
 });
 

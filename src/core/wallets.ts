@@ -58,6 +58,7 @@ const perWallet = <T>(prefix: string) => Object.assign((id: string) => key<T>(pr
 /** Every record the app keeps in the vault. Existing vaults and backups depend on these names. */
 export const vaultKey = {
   settings: key<Settings>("settings"),
+  restoredServer: key<string>("restoredServer"),
   book: key<Contact[]>("book"),
   wallet: perWallet<WalletRecord>("wallet/"),
   labels: perWallet<Record<string, string>>("labels/"),
@@ -154,7 +155,11 @@ export async function backupRecords(vault: Store): Promise<Record<string, unknow
   const keys = (await vault.keys()).filter(
     (key) => key === vaultKey.settings || key === vaultKey.book || kinds.some((kind) => key.startsWith(kind.prefix)),
   );
-  return Object.fromEntries(await Promise.all(keys.map(async (key) => [key, await vault.get(key)])));
+  const records = Object.fromEntries(await Promise.all(keys.map(async (key) => [key, await vault.get(key)])));
+  const server = await readRecord(vault, vaultKey.restoredServer);
+  const settings = records[vaultKey.settings] as Settings | undefined;
+  if (server && !settings?.server) records[vaultKey.settings] = { ...settings, server };
+  return records;
 }
 
 export type Merged = { added: string[]; skipped: string[]; labels: number; kept: number };
@@ -217,8 +222,17 @@ export async function mergeBackup(vault: Store, records: Record<string, unknown>
   for (const c of backedUp(vaultKey.book) ?? []) if (!book.some((b) => b.address === c.address)) book.push(c);
   await writeRecord(vault, vaultKey.book, book);
   const settings: Record<string, unknown> = { ...(await getSettings(vault)) };
-  for (const [key, value] of Object.entries(backedUp(vaultKey.settings) ?? {}))
-    if (settings[key] == null && key !== "walletId" && key !== "fiat") settings[key] = value;
+  const incoming = backedUp(vaultKey.settings);
+  for (const [key, value] of Object.entries(incoming ?? {}))
+    if (settings[key] == null && key !== "server" && key !== "walletId" && key !== "fiat") settings[key] = value;
+  if (
+    settings.server == null &&
+    typeof incoming?.server === "string" &&
+    incoming.server &&
+    !(await readRecord(vault, vaultKey.restoredServer))
+  ) {
+    await writeRecord(vault, vaultKey.restoredServer, incoming.server);
+  }
   await writeRecord(vault, vaultKey.settings, settings as Settings);
   return merged;
 }

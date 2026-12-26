@@ -16,6 +16,14 @@ const PARSE = {
   disableScriptCheck: true,
 };
 
+/** Finding every used address would take more of them than the scan may derive. */
+export class DiscoveryLimit extends Error {
+  constructor() {
+    super("The address discovery limit was reached. Try again to look further.");
+    this.name = "DiscoveryLimit";
+  }
+}
+
 export type WalletCache = Awaited<ReturnType<typeof openCache>>;
 
 /** The chain data and raw transactions kept between visits, and the addresses derived for them. */
@@ -29,8 +37,8 @@ export async function openCache(
   const btc = NETWORKS[network];
   const chains = descriptor.keys[0]!.path.some(Array.isArray) ? 2 : 1;
   const keys = vaultKey.cache(id);
-  let cache = (await readRecord(vault, keys.state)) ?? emptyCache(Array.from({ length: chains }, () => []));
-  let raw = (await readRecord(vault, keys.txs)) ?? {};
+  const cache = (await readRecord(vault, keys.state)) ?? emptyCache(Array.from({ length: chains }, () => []));
+  const raw = (await readRecord(vault, keys.txs)) ?? {};
   let txsChanged = false;
 
   const scripts = new Map<string, { script: string; hash: string }>();
@@ -50,7 +58,7 @@ export async function openCache(
       return null;
     }
   };
-  let parsedTxs = new Map<string, Parsed>();
+  const parsedTxs = new Map<string, Parsed>();
   const parsed = (txid: string): Parsed | undefined => {
     if (!raw[txid]) return undefined;
     let p = parsedTxs.get(txid);
@@ -61,18 +69,26 @@ export async function openCache(
     return p;
   };
   const hashes = () => cache.addresses.flat().map((a) => scriptOf(a).hash);
-  const lastUsed = (chain: number) => lastUsedOn({ cache, scriptOf }, chain);
+  const lastUsed = (chain: number, histories = cache.histories) =>
+    lastUsedOn({ cache: { ...cache, histories }, scriptOf }, chain);
 
-  /** Derives up to the gap limit past the last used address, and returns the new scripthashes. */
-  function extend(minimum = 0): string[] {
+  /**
+   * Derives up to the gap limit past the last address used in `histories`, and returns the new scripthashes.
+   * @throws {DiscoveryLimit} if a chain needs more addresses than its limit.
+   */
+  function extend(minimum = 0, limits?: number[], histories = cache.histories): string[] {
+    const targets = cache.addresses.map((list, chain) => {
+      const need = Math.max(lastUsed(chain, histories) + 1 + gapLimit, minimum);
+      if (list.length >= need) return list.length;
+      const limit = limits?.[chain] ?? Infinity;
+      if (need > limit) throw new DiscoveryLimit();
+      // Doubling keeps a long history to a few round trips, at the cost of some unused addresses.
+      return minimum ? need : Math.min(limit, Math.max(need, list.length * 2));
+    });
     const added: string[] = [];
     for (let chain = 0; chain < chains; chain++) {
       const list = cache.addresses[chain]!;
-      const need = Math.max(lastUsed(chain) + 1 + gapLimit, minimum);
-      if (list.length >= need) continue;
-      // Doubling keeps a long history to a few round trips, at the cost of some unused addresses.
-      const target = minimum ? need : Math.max(need, list.length * 2);
-      for (let i = list.length; i < target; i++) {
+      for (let i = list.length; i < targets[chain]!; i++) {
         const address = deriveAddress(descriptor, network, chain, i);
         list.push(address);
         added.push(scriptOf(address).hash);
@@ -80,11 +96,40 @@ export async function openCache(
     }
     return added;
   }
-  extend();
+  extend(gapLimit);
+
+  /** Broadcasts recorded since `begin`, which the histories a sync is fetching may lack. */
+  let sent: [bytes: Uint8Array, own: ReadonlyMap<string, { address: string }>][] = [];
+  function record(bytes: Uint8Array, own: ReadonlyMap<string, { address: string }>) {
+    const tx = Transaction.fromRaw(bytes, PARSE);
+    raw[tx.id] = hex.encode(bytes);
+    txsChanged = true;
+    const p = parsed(tx.id)!;
+    const unconfirmedParents = p.inputs.some((i) =>
+      Object.values(cache.histories).some((l) => l.some((e) => e.txid === i.txid && e.height === null)),
+    );
+    const spends = new Set(p.inputs.map(outpoint));
+    const conflicts = (e: HistoryEntry) =>
+      e.height === null && e.txid !== tx.id && !!parsed(e.txid)?.inputs.some((i) => spends.has(outpoint(i)));
+    for (const [hash, list] of Object.entries(cache.histories)) {
+      const kept = list.filter((e) => !conflicts(e));
+      if (kept.length) cache.histories[hash] = kept;
+      else delete cache.histories[hash];
+    }
+    const touched = [...p.outputs, ...p.inputs.flatMap((i) => parsed(i.txid)?.outputs[i.vout] ?? [])];
+    for (const { script } of touched) {
+      const info = own.get(script);
+      if (!info) continue;
+      const hash = scriptOf(info.address).hash;
+      const list = cache.histories[hash] ?? [];
+      if (!list.some((e) => e.txid === tx.id)) list.push({ txid: tx.id, height: null, unconfirmedParents });
+      cache.histories[hash] = list;
+    }
+    cache.seen[tx.id] ??= now();
+  }
 
   return {
-    /** Replaced by `reset`. The sync engine writes its chain fields. */
-    get state() {
+    get state(): Readonly<typeof cache> {
       return cache;
     },
     scriptOf,
@@ -101,61 +146,51 @@ export async function openCache(
         return list.slice(from, from + gapLimit).map((a) => scriptOf(a).hash);
       });
     },
+    /** How many addresses past `lengths` are used. */
+    used: (lengths: number[]) =>
+      cache.addresses
+        .flatMap((list, chain) => list.slice(lengths[chain]))
+        .filter((a) => cache.histories[scriptOf(a).hash]).length,
     /** Drops addresses past both `lengths` and the gap limit. */
     trim(lengths: number[]) {
       cache.addresses.forEach((list, chain) => {
         list.length = Math.min(list.length, Math.max(lengths[chain]!, lastUsed(chain) + 1 + gapLimit));
       });
     },
-    /** Forgets everything but the addresses. */
-    reset() {
-      cache = emptyCache(cache.addresses);
-      raw = {};
-      parsedTxs = new Map();
-      txsChanged = true;
+    /** Call before asking the server for the histories that `commit` will store. */
+    begin() {
+      sent = [];
+    },
+    commit(next: Partial<Omit<typeof cache, "addresses">>) {
+      Object.assign(cache, next);
+      for (const [bytes, own] of sent.splice(0)) record(bytes, own);
     },
     /** Throws if a transaction does not match its txid. */
     store(txids: string[], found: Uint8Array[]) {
+      if (found.length !== txids.length) throw new Error("The server sent an incomplete transaction batch");
       txids.forEach((txid, i) => {
         if (Transaction.fromRaw(found[i]!, PARSE).id !== txid) {
           throw new Error(`The server sent a different transaction for ${txid}`);
         }
-        raw[txid] = hex.encode(found[i]!);
       });
+      txids.forEach((txid, i) => (raw[txid] = hex.encode(found[i]!)));
       txsChanged = true;
     },
     /** Records `bytes` as unconfirmed on the addresses in `own` it touches, dropping any it conflicts with. */
     addTransaction(bytes: Uint8Array, own: ReadonlyMap<string, { address: string }>) {
-      const tx = Transaction.fromRaw(bytes, PARSE);
-      raw[tx.id] = hex.encode(bytes);
-      txsChanged = true;
-      const p = parsed(tx.id)!;
-      const unconfirmedParents = p.inputs.some((i) =>
-        Object.values(cache.histories).some((l) => l.some((e) => e.txid === i.txid && e.height === null)),
-      );
-      const spends = new Set(p.inputs.map(outpoint));
-      const conflicts = (e: HistoryEntry) =>
-        e.height === null && e.txid !== tx.id && !!parsed(e.txid)?.inputs.some((i) => spends.has(outpoint(i)));
-      for (const [hash, list] of Object.entries(cache.histories)) {
-        const kept = list.filter((e) => !conflicts(e));
-        if (kept.length) cache.histories[hash] = kept;
-        else delete cache.histories[hash];
-      }
-      const touched = [...p.outputs, ...p.inputs.flatMap((i) => parsed(i.txid)?.outputs[i.vout] ?? [])];
-      for (const { script } of touched) {
-        const info = own.get(script);
-        if (!info) continue;
-        const hash = scriptOf(info.address).hash;
-        const list = cache.histories[hash] ?? [];
-        if (!list.some((e) => e.txid === tx.id)) list.push({ txid: tx.id, height: null, unconfirmedParents });
-        cache.histories[hash] = list;
-      }
-      cache.seen[tx.id] ??= now();
+      sent.push([bytes, own]);
+      record(bytes, own);
     },
     async persist() {
       await writeRecord(vault, keys.state, cache);
-      if (txsChanged) await writeRecord(vault, keys.txs, raw);
+      if (!txsChanged) return;
       txsChanged = false;
+      try {
+        await writeRecord(vault, keys.txs, raw);
+      } catch (error) {
+        txsChanged = true;
+        throw error;
+      }
     },
   };
 }

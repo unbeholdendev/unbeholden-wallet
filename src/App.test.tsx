@@ -56,8 +56,8 @@ const REGTEST_GENESIS = (() => {
   return bytes;
 })();
 
-function renderApp(failure: ConnectionFailure | null = null) {
-  render(<App kdf={CHEAP} factory={() => fakeBackend({ failure })} />);
+function renderApp(failure: ConnectionFailure | null = null, factory = () => fakeBackend({ failure })) {
+  render(<App kdf={CHEAP} factory={factory} />);
   return userEvent.setup();
 }
 
@@ -513,6 +513,51 @@ describe("no passphrase", () => {
   }, 30_000);
 });
 
+it("stays locked when a settings save finishes after locking", async () => {
+  await existingVault({ server: null });
+  location.hash = "#/settings";
+  const user = renderApp();
+  await unlock(user);
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const put = vi.spyOn(Vault.prototype, "put").mockReturnValueOnce(pending);
+  try {
+    await user.click(await screen.findByRole("checkbox", { name: "Spend unconfirmed payments from others" }));
+    expect(put).toHaveBeenCalledOnce();
+    await user.click(screen.getByRole("button", { name: "Lock now" }));
+    await act(async () => finish());
+    expect(screen.getByRole("button", { name: "Unlock" })).toBeTruthy();
+  } finally {
+    put.mockRestore();
+  }
+});
+
+it("does not connect when the server is saved after locking", async () => {
+  await existingVault({ server: null });
+  location.hash = "#/connect";
+  const factory = vi.fn(() => fakeBackend());
+  const user = renderApp(null, factory);
+  await unlock(user);
+  await user.type(await screen.findByLabelText("Server address"), SERVER);
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const put = vi.spyOn(Vault.prototype, "put").mockReturnValueOnce(pending);
+  try {
+    await user.click(screen.getByRole("button", { name: "Connect" }));
+    expect(put).toHaveBeenCalledOnce();
+    await user.click(screen.getByRole("button", { name: "Lock" }));
+    await act(async () => finish());
+    expect(screen.getByRole("button", { name: "Unlock" })).toBeTruthy();
+    expect(factory).not.toHaveBeenCalled();
+  } finally {
+    put.mockRestore();
+  }
+});
+
 describe("backup", () => {
   afterEach(() => vi.restoreAllMocks());
 
@@ -556,7 +601,8 @@ describe("backup", () => {
     cleanup();
     await destroyVault();
     location.hash = "";
-    user = renderApp();
+    const factory = vi.fn(() => fakeBackend());
+    user = renderApp(null, factory);
     await user.upload(await screen.findByLabelText("Choose backup file"), new File([text], "wallet-backup.json"));
     await user.type(screen.getByLabelText("Passphrase of the backup"), "incorrect horse");
     await user.click(screen.getByRole("button", { name: "Restore" }));
@@ -566,6 +612,16 @@ describe("backup", () => {
     await user.click(screen.getByRole("button", { name: "Restore" }));
     await waitFor(() => expect(document.querySelector("header summary")?.textContent).toMatch(/^Spending/));
 
+    expect(screen.queryByText("Opening the wallet.")).toBeNull();
+    expect(screen.getByRole("link", { name: "Check the server from your backup" }).getAttribute("href")).toBe(
+      "#/settings",
+    );
+    await act(async () => {
+      location.hash = `#/tx/${"ab".repeat(32)}`;
+    });
+    expect(await screen.findByText(/^Looking a transaction up needs the server/)).toBeTruthy();
+    expect(factory).not.toHaveBeenCalled();
+
     const restored = await unlockVault(PASSPHRASE);
     const [copy] = await listWallets(restored);
     expect(copy).toMatchObject({ name: "Spending", descriptor: BIP84_ZPUB, network: "mainnet" });
@@ -573,8 +629,18 @@ describe("backup", () => {
     expect(await restored.get(`frozen/${copy!.id}`)).toEqual(["aa:0"]);
     expect(await restored.get(`requests/${copy!.id}`)).toEqual([{ address: "bc1qaddress", sats: 1000 }]);
     expect(await restored.get("book")).toEqual([{ address: "address A", name: "Landlord" }]);
-    expect(await restored.get("settings")).toMatchObject({ server: SERVER, idleMinutes: 5 });
+    expect(await restored.get("settings")).toMatchObject({ server: null, idleMinutes: 5 });
     restored.lock();
+
+    await act(async () => {
+      location.hash = "#/settings";
+    });
+    await user.click(await screen.findByRole("button", { name: "Lock now" }));
+    await unlock(user);
+    expect(await screen.findByText(SERVER)).toBeTruthy();
+    expect(factory).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Approve and connect" }));
+    await waitFor(() => expect(factory).toHaveBeenCalledExactlyOnceWith(SERVER));
   }, 30_000);
 
   it("adds to the vault in Settings, replaces nothing, and refuses a changed file", async () => {

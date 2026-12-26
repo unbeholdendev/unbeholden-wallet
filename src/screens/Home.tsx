@@ -95,6 +95,25 @@ export function Home() {
   );
 }
 
+/** The wallet's screens while the vault has no server to open it with. */
+export function NoServer() {
+  const { restoredServer } = useVault();
+  return (
+    <Empty title="Not connected to a server yet">
+      <div className="grid justify-items-start gap-3">
+        <p className="m-0">
+          {restoredServer
+            ? "Your backup names a server, but this browser won't contact it until you approve the address."
+            : "This wallet opens once you connect to your server."}
+        </p>
+        <a className={buttonClass({ variant: "primary" })} href={restoredServer ? "#/settings" : "#/connect"}>
+          {restoredServer ? "Check the server from your backup" : "Connect to your server"}
+        </a>
+      </div>
+    </Empty>
+  );
+}
+
 /** Home and the wallet tabs before there is a wallet. */
 export function Start() {
   const { connection } = useConnection();

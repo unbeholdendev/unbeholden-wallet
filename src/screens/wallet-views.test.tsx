@@ -792,6 +792,68 @@ describe("the connection", () => {
   });
 });
 
+describe("while the wallet is still looking for payments", () => {
+  const paidTo = (index: number) => {
+    const address = deriveAddress(parseDescriptor(DEMO_DESCRIPTOR, "mainnet"), "mainnet", 0, index);
+    const tx = new Tx({ allowUnknownInputs: true, allowUnknownOutputs: true, disableScriptCheck: true });
+    tx.addInput({ txid: "ab".repeat(32), index: 0 });
+    tx.addOutput({ script: OutScript.encode(Address(NETWORKS.mainnet).decode(address)), amount: 10_000n });
+    return tx.unsignedTx;
+  };
+
+  it("shows no receive address while a payment to it may be loading", async () => {
+    await openApp("#/receive");
+    expect(await screen.findByRole("button", { name: /^Copy/ })).toBeTruthy();
+    const backend = backends[0]!;
+    backend.transactions = () => new Promise(() => {});
+    await act(async () => backend.addToMempool(paidTo(7)));
+    expect(await screen.findByText(/Checking which addresses have been paid/)).toBeTruthy();
+  });
+
+  it("shows no receive address when a payment to it could not be loaded", async () => {
+    await openApp("#/receive");
+    expect(await screen.findByRole("button", { name: /^Copy/ })).toBeTruthy();
+    const backend = backends[0]!;
+    backend.transactions = async () => {
+      throw new Error("The server went away");
+    };
+    await act(async () => backend.addToMempool(paidTo(7)));
+    expect(await screen.findByText(/^The last sync failed\. The server went away/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^Copy/ })).toBeNull();
+  });
+
+  it.each([
+    ["the first sync failed", "history", /^The last sync failed\. The server went away/],
+    ["there is no connection", "connect", /^Not connected to your server/],
+  ] as const)("says why there is no receive address when %s", async (_, call, reason) => {
+    await destroyVault();
+    const vault = await createVault(PASSPHRASE, CHEAP);
+    await saveSettings(vault, { server: "wss://node.example.ts.net:50004" });
+    await createWallet(vault, { name: "Fresh", descriptor: DEMO_DESCRIPTOR, network: "mainnet" });
+    vault.lock();
+    const backend = demoBackend();
+    backend[call] = async () => {
+      throw new Error("The server went away");
+    };
+    location.hash = "#/receive";
+    render(<App kdf={CHEAP} factory={() => backend} />);
+    const user = userEvent.setup();
+    await user.type(await screen.findByLabelText("Passphrase"), PASSPHRASE);
+    await user.click(screen.getByRole("button", { name: "Unlock" }));
+    expect(await screen.findByText(reason)).toBeTruthy();
+    expect(screen.queryByText(/Checking which addresses/)).toBeNull();
+  });
+
+  it("says a deeper scan failed rather than that it found nothing", async () => {
+    const user = await openApp("#/addresses");
+    backends[0]!.history = async () => {
+      throw new Error("The server went away");
+    };
+    await user.click(await screen.findByRole("button", { name: /^Scan/ }));
+    expect(await screen.findByText(/The scan didn't finish\. The server went away/)).toBeTruthy();
+  });
+});
+
 describe("the receive request", () => {
   // https://github.com/bitcoin/bips/blob/master/bip-0173.mediawiki (test vectors)
   const address = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";

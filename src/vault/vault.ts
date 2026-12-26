@@ -164,11 +164,17 @@ const boxText = (box: Sealed) => ({ iv: hex.encode(box.iv), data: hex.encode(box
 const boxBytes = (box: { iv: string; data: string }) =>
   ({ iv: hex.decode(box.iv), data: hex.decode(box.data) }) as Sealed;
 
+function checkBackupKdf({ m, t, p }: KdfParams) {
+  if (![m, t, p].every((n) => Number.isInteger(n) && n > 0) || m > 64 * 1024 || t > 4 || p > 4 || m < 8 * p)
+    throw new BadBackup("This backup uses unsupported passphrase settings.");
+}
+
 export async function sealBackup(
   passphrase: string,
   records: Record<string, unknown>,
   kdf = DEFAULT_KDF,
 ): Promise<string> {
+  checkBackupKdf(kdf);
   const { header, key } = await newHeader(passphrase, kdf);
   const data = await seal(key, BACKUP_DATA, { records });
   return JSON.stringify({ ...BACKUP, salt: header.salt, kdf, check: boxText(header.check), data: boxText(data) });
@@ -189,14 +195,14 @@ export async function openBackup(text: string, passphrase: string): Promise<Reco
   let header: Header;
   let data: Sealed;
   try {
-    hex.decode(file.salt);
+    if (typeof file.salt !== "string" || !/^[0-9a-f]{32}$/i.test(file.salt)) throw new Error();
     const { m, t, p } = file.kdf;
-    if (![m, t, p].every((n) => Number.isInteger(n) && n > 0)) throw new Error();
     header = { salt: file.salt, kdf: { m, t, p }, check: boxBytes(file.check) };
     data = boxBytes(file.data);
   } catch {
     throw notOne;
   }
+  checkBackupKdf(header.kdf!);
   const key = await checkPassphrase(passphrase, header);
   try {
     return (await unseal(key, BACKUP_DATA, data)).records;

@@ -1,4 +1,4 @@
-import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   backupRecords,
   type Contact,
@@ -33,6 +33,7 @@ import {
   sealBackup,
   unlockVault,
   Vault,
+  VaultLocked,
   vaultExists,
 } from "../vault/vault";
 
@@ -47,6 +48,7 @@ type Open = {
   /** Without one, it opens by itself and never locks. */
   passphrase: boolean;
   settings: Settings;
+  restoredServer: string | null;
   wallets: WalletRecord[];
   walletId: string | null;
   /** Counts backups merged in, so the open wallet rereads its labels. */
@@ -69,7 +71,9 @@ type VaultApi = {
   exportBackup(passphrase: string): Promise<string>;
   /** Merges into the vault, or on first run makes one with the backup's passphrase. */
   restoreBackup(file: string, passphrase: string): Promise<Merged>;
-  saveSettings(patch: Partial<Settings>): Promise<void>;
+  /** Returns whether the vault is still open. */
+  saveSettings(patch: Partial<Settings>): Promise<boolean>;
+  approveRestoredServer(): Promise<string | null>;
   addWallet(wallet: NewWallet): Promise<WalletRecord>;
   renameWallet(id: string, name: string): Promise<void>;
   renameWalletGroup(id: string, name: string): Promise<void>;
@@ -124,31 +128,69 @@ async function load(vault: Store): Promise<Open> {
   const wallets = await listWallets(vault);
   const settings: Settings = await getSettings(vault);
   const walletId = (wallets.find((w) => w.id === settings.walletId) ?? wallets[0])?.id ?? null;
+  const restoredServer = (await readRecord(vault, vaultKey.restoredServer)) ?? null;
   const draft = !(vault instanceof Vault);
-  return { vault, draft, passphrase: !draft && vault.hasPassphrase, settings, wallets, walletId, restored: 0 };
+  return {
+    vault,
+    draft,
+    passphrase: !draft && vault.hasPassphrase,
+    settings,
+    restoredServer,
+    wallets,
+    walletId,
+    restored: 0,
+  };
 }
 
 export function VaultProvider({ kdf = DEFAULT_KDF, children }: { kdf?: KdfParams; children: ReactNode }) {
   const [state, setState] = useState<VaultState>({ phase: "loading" });
   const [persistence, setPersistence] = useState<Persistence | null>(null);
 
-  const open = useCallback(async (vault: Vault) => {
-    setState({ phase: "open", ...(await load(vault)) });
+  const generation = useRef(0);
+  const activeVault = useRef<Vault | null>(null);
+  const creating = useRef<Promise<void> | null>(null);
+
+  const open = useCallback(async (vault: Vault, attempt: number) => {
+    try {
+      if (attempt !== generation.current) throw new VaultLocked();
+      const next = await load(vault);
+      if (attempt !== generation.current) throw new VaultLocked();
+      activeVault.current?.lock();
+      activeVault.current = vault;
+      setState({ phase: "open", ...next });
+    } catch (error) {
+      vault.lock();
+      throw error;
+    }
     requestPersistence().then(setPersistence, () => setPersistence("unsupported"));
   }, []);
 
   useEffect(() => {
-    unlockVault(null).then(open, async () =>
-      setState((await vaultExists()) ? { phase: "locked" } : { phase: "open", ...(await load(memoryStore())) }),
+    const attempt = ++generation.current;
+    unlockVault(null).then(
+      (vault) => open(vault, attempt).catch(() => {}),
+      async () => {
+        const next: VaultState = (await vaultExists())
+          ? { phase: "locked" }
+          : { phase: "open", ...(await load(memoryStore())) };
+        if (attempt === generation.current) setState(next);
+      },
     );
+    return () => {
+      generation.current++;
+      activeVault.current?.lock();
+      activeVault.current = null;
+    };
   }, [open]);
 
   const vault = state.phase === "open" && state.vault instanceof Vault ? state.vault : null;
   const lock = useCallback(() => {
     log("lock");
-    vault?.lock();
+    generation.current++;
+    activeVault.current?.lock();
+    activeVault.current = null;
     setState({ phase: "locked" });
-  }, [vault]);
+  }, []);
 
   const idleMinutes =
     state.phase === "open" && state.passphrase ? (state.settings.idleMinutes ?? IDLE_DEFAULT_MINUTES) : null;
@@ -169,8 +211,19 @@ export function VaultProvider({ kdf = DEFAULT_KDF, children }: { kdf?: KdfParams
   }, [idleMinutes, lock]);
 
   const api = useMemo<VaultApi>(() => {
-    const create = async (passphrase: string | null) => {
+    const attempt = generation.current;
+    const current = () => attempt === generation.current;
+    const update = (change: Partial<Open> | ((state: Open) => Partial<Open>)) => {
+      if (!current()) return;
+      setState((previous) =>
+        previous.phase === "open" && state.phase === "open" && previous.vault === state.vault
+          ? { ...previous, ...(typeof change === "function" ? change(previous) : change) }
+          : previous,
+      );
+    };
+    const makeVault = async (passphrase: string | null) => {
       if (state.phase !== "open" || !state.draft) throw new Error("A vault already exists in this browser");
+      if (!current()) throw new VaultLocked();
       const created = await createVault(passphrase, kdf);
       try {
         for (const key of await state.vault.keys()) await created.put(key, await state.vault.get(key));
@@ -179,27 +232,48 @@ export function VaultProvider({ kdf = DEFAULT_KDF, children }: { kdf?: KdfParams
         await destroyVault().catch(() => {});
         throw error;
       }
-      await open(created);
+      await open(created, attempt);
       log("vault created", { passphrase: passphrase !== null });
+    };
+    const create = async (passphrase: string | null) => {
+      if (creating.current) throw new Error("A vault is already being created");
+      const made = makeVault(passphrase);
+      const clear = () => {
+        creating.current = null;
+      };
+      creating.current = made.then(clear, clear);
+      return made;
     };
     return {
       state,
       persistence,
       create,
       unlock: async (passphrase) => {
-        await open(await unlockVault(passphrase));
+        if (!current()) throw new VaultLocked();
+        await open(await unlockVault(passphrase), attempt);
         log("unlocked");
       },
       lock,
       destroy: async () => {
-        vault?.lock();
-        await destroyVault();
+        if (!current()) throw new VaultLocked();
+        const destroying = ++generation.current;
+        activeVault.current?.lock();
+        activeVault.current = null;
+        try {
+          // A vault half made would otherwise outlive this, or its clean-up delete the next one.
+          await creating.current;
+          await destroyVault();
+        } catch (error) {
+          if (destroying === generation.current) setState((state) => ({ ...state }));
+          throw error;
+        }
+        const next = await load(memoryStore());
+        if (destroying === generation.current) setState({ phase: "open", ...next });
         log("vault destroyed");
-        setState({ phase: "open", ...(await load(memoryStore())) });
       },
       changePassphrase: async (old, next) => {
         await vault!.changePassphrase(old, next, kdf);
-        if (state.phase === "open") setState({ ...state, passphrase: next !== null });
+        update({ passphrase: next !== null });
       },
       exportBackup: async (passphrase) => {
         if (vault!.hasPassphrase) await vault!.verify(passphrase);
@@ -207,48 +281,64 @@ export function VaultProvider({ kdf = DEFAULT_KDF, children }: { kdf?: KdfParams
       },
       restoreBackup: async (file, passphrase) => {
         if (state.phase !== "open") throw new Error("The vault is locked");
-        const merged = await mergeBackup(state.vault, await openBackup(file, passphrase));
+        const records = await openBackup(file, passphrase);
+        if (!current()) throw new VaultLocked();
+        const merged = await mergeBackup(state.vault, records);
         if (state.draft) await create(passphrase);
-        else setState({ ...state, ...(await load(state.vault)), restored: state.restored + 1 });
+        else {
+          const next = await load(state.vault);
+          update((previous) => ({ ...next, restored: previous.restored + 1 }));
+        }
         log("backup restored");
         return merged;
       },
       saveSettings: async (patch) => {
-        if (state.phase !== "open") return;
+        if (state.phase !== "open") return false;
         const settings = { ...state.settings, ...patch };
         await saveSettings(state.vault, settings);
-        setState({ ...state, settings });
+        update({ settings });
+        return current();
+      },
+      approveRestoredServer: async () => {
+        if (!current() || state.phase !== "open" || state.draft || state.settings.server || !state.restoredServer)
+          return null;
+        const server = state.restoredServer;
+        const settings = await getSettings(state.vault);
+        if (!current() || settings.server) return null;
+        await saveSettings(state.vault, { ...settings, server });
+        update((previous) => ({ settings: { ...previous.settings, server } }));
+        return current() ? server : null;
       },
       addWallet: async (wallet) => {
         if (state.phase !== "open") throw new Error("The vault is locked");
         const record = await createWallet(state.vault, wallet);
         const settings = { ...state.settings, walletId: record.id };
         await saveSettings(state.vault, settings);
-        setState({ ...state, settings, wallets: await listWallets(state.vault), walletId: record.id });
+        update({ settings, wallets: await listWallets(state.vault), walletId: record.id });
         log("wallet added", { network: record.network });
         return record;
       },
       renameWallet: async (id, name) => {
         if (state.phase !== "open") return;
         await renameWallet(state.vault, id, name);
-        setState({ ...state, wallets: state.wallets.map((w) => (w.id === id ? { ...w, name } : w)) });
+        update((previous) => ({ wallets: previous.wallets.map((w) => (w.id === id ? { ...w, name } : w)) }));
       },
       renameWalletGroup: async (id, name) => {
         if (state.phase !== "open") return;
         await renameWalletGroup(state.vault, id, name);
-        setState({ ...state, wallets: await listWallets(state.vault) });
+        update({ wallets: await listWallets(state.vault) });
       },
       removeWallet: async (id) => {
         if (state.phase !== "open") return;
         await deleteWallet(state.vault, id);
         const wallets = state.wallets.filter((w) => w.id !== id);
         log("wallet removed");
-        setState({ ...state, wallets, walletId: state.walletId === id ? (wallets[0]?.id ?? null) : state.walletId });
+        update({ wallets, walletId: state.walletId === id ? (wallets[0]?.id ?? null) : state.walletId });
       },
       selectWallet: (id) => {
         if (state.phase !== "open") return;
         const settings = { ...state.settings, walletId: id };
-        setState({ ...state, settings, walletId: id });
+        update({ settings, walletId: id });
         saveSettings(state.vault, settings).catch(() => {});
       },
     };

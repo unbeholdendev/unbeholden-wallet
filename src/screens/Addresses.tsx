@@ -48,12 +48,14 @@ export function Addresses() {
   const reused = [...snapshot.addresses.receive, ...snapshot.addresses.change].filter((a) => a.reused).length;
   const scan = async () => {
     setScanning(true);
-    const found = (await session?.scanDeeper(DEEPER)) ?? 0;
+    const found = (await session?.scanDeeper(DEEPER)) ?? null;
     setScanning(false);
     toast(
-      found
-        ? `Found ${found === 1 ? "1 used address" : `${found} used addresses`} further on`
-        : `Nothing in the next ${DEEPER} addresses on each chain`,
+      found === null
+        ? `The scan didn't finish. ${session?.getSnapshot().error ?? "Connect to your server, then try again."}`
+        : found
+          ? `Found ${found === 1 ? "1 used address" : `${found} used addresses`} further on`
+          : `Nothing in the next ${DEEPER} addresses on each chain`,
     );
   };
 

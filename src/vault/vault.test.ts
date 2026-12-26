@@ -302,6 +302,23 @@ describe("vault", () => {
 });
 
 describe("backup file", () => {
+  it.each([
+    { m: 8, t: 5, p: 1 },
+    { m: 40, t: 1, p: 5 },
+    { m: 65537, t: 1, p: 1 },
+  ])("refuses unsupported Argon2id costs %j", async (kdf) => {
+    const file = JSON.parse(await sealBackup(PASSPHRASE, {}, CHEAP));
+    await expect(openBackup(JSON.stringify({ ...file, kdf }), PASSPHRASE)).rejects.toThrow(BadBackup);
+    await expect(sealBackup(PASSPHRASE, {}, kdf)).rejects.toThrow(BadBackup);
+  });
+
+  it.each([(salt: string) => [salt], (salt: string) => salt.slice(2)])("refuses a malformed salt", async (change) => {
+    const file = JSON.parse(await sealBackup(PASSPHRASE, {}, CHEAP));
+    await expect(openBackup(JSON.stringify({ ...file, salt: change(file.salt) }), PASSPHRASE)).rejects.toThrow(
+      BadBackup,
+    );
+  });
+
   it("opens with its passphrase and refuses what it cannot trust", async () => {
     const file = await sealBackup(PASSPHRASE, wallets, CHEAP);
     expect(await openBackup(file, PASSPHRASE)).toEqual(wallets);

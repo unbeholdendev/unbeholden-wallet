@@ -166,7 +166,7 @@ export function Connect({ onboarding = false }: { onboarding?: boolean }) {
     event.preventDefault();
     const target = url.trim();
     if (!target) return;
-    if (target !== settings.server) await saveSettings({ server: target });
+    if (target !== settings.server && !(await saveSettings({ server: target }))) return;
     await connect(target);
   };
 

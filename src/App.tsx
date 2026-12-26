@@ -16,7 +16,7 @@ import { Coins } from "./screens/Coins";
 import { Connect } from "./screens/Connect";
 import { CreateVault } from "./screens/CreateVault";
 import { Guide, Trust } from "./screens/Guides";
-import { Home, Start } from "./screens/Home";
+import { Home, NoServer, Start } from "./screens/Home";
 import { ImportWallet } from "./screens/ImportWallet";
 import { Lookup } from "./screens/Lookup";
 import { SignMessage, VerifyMessage } from "./screens/Messages";
@@ -61,7 +61,7 @@ function Unlocked({ route }: { route: string[] }) {
     ) : screen === "import" ? (
       <ImportWallet />
     ) : screen === "tx" ? (
-      wallets.length ? (
+      wallets.length && settings.server ? (
         <Transaction txid={detail} />
       ) : (
         <Lookup txid={detail} />
@@ -74,6 +74,8 @@ function Unlocked({ route }: { route: string[] }) {
       <Block height={detail} />
     ) : !wallets.length ? (
       <Start />
+    ) : !settings.server ? (
+      <NoServer />
     ) : screen === "coin" ? (
       <CoinHistory point={detail} />
     ) : screen === "sign-message" ? (

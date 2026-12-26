@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { memoryStore } from "../vault/vault";
-import { getSettings, mergeBackup, vaultKey } from "./wallets";
+import { backupRecords, getSettings, mergeBackup, readRecord, saveSettings, vaultKey } from "./wallets";
 
 it.each([undefined, null])("does not import price-service consent over %s", async (fiat) => {
   const vault = memoryStore();
@@ -8,6 +8,21 @@ it.each([undefined, null])("does not import price-service consent over %s", asyn
   await mergeBackup(vault, { settings: { fiat: { source: "mempool", currency: "USD" } } });
   expect((await vault.get<{ fiat?: unknown }>("settings"))?.fiat).toBe(fiat);
   expect((await getSettings(vault)).server).toBeNull();
+});
+
+it("keeps a restored server in backups and gives an existing server priority", async () => {
+  const vault = memoryStore();
+  const server = "wss://restored.example";
+  await mergeBackup(vault, { settings: { server } });
+  expect(await getSettings(vault)).toEqual({ server: null });
+  expect(await backupRecords(vault)).toMatchObject({ settings: { server } });
+
+  const configured = memoryStore();
+  const local = "wss://local.example";
+  await saveSettings(configured, { server: local });
+  await mergeBackup(configured, await backupRecords(vault));
+  expect(await getSettings(configured)).toEqual({ server: local });
+  expect(await readRecord(configured, vaultKey.restoredServer)).toBeUndefined();
 });
 
 it("names records as existing vaults and backups store them", () => {
