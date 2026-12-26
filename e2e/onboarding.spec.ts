@@ -20,7 +20,6 @@ for (const { width, height } of [
     await expect(page.getByRole("button", { name: "Retry connection" })).toBeVisible();
 
     await page.reload();
-    await start.click();
     await expect(server).toHaveValue("");
   });
 }

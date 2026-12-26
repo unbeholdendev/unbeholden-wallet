@@ -8,5 +8,5 @@ test("keeps working offline once loaded", async ({ page, context }) => {
 
   await context.setOffline(true);
   await page.reload();
-  await expect(page.getByText(/^Version \d+\.\d+\.\d+\+\w+/)).toBeVisible();
+  await expect(page.getByText(/^Version (v\d+\.\d+\.\d+(-\d+-g[0-9a-f]+)?|[0-9a-f]{7,})$/)).toBeVisible();
 });

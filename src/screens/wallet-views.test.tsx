@@ -8,7 +8,7 @@ import { scriptHash, txidOf } from "../backend/backend";
 import type { ConnectionStatus } from "../backend/electrum";
 import { type FakeBackend, fakeBackend } from "../backend/fake";
 import { createWallet, saveSettings } from "../core/wallets";
-import { DEMO_DESCRIPTOR, DEMO_FOREIGN, DEMO_TXIDS, demoBackend, seedDemoVault } from "../fixture";
+import { DEMO_DESCRIPTOR, DEMO_FOREIGN, DEMO_TXIDS, demoBackend, demoFixture, seedDemoVault } from "../fixture";
 import { createVault, destroyVault, unlockVault } from "../vault/vault";
 import { deriveAddress } from "../wallet/derive";
 import { parseDescriptor } from "../wallet/descriptor";
@@ -232,7 +232,6 @@ describe("wallet views on the demo history", () => {
   });
 
   it("reveals history in batches of 25 after searching and filtering", async () => {
-    const backend = demoBackend();
     const address = deriveAddress(parseDescriptor(DEMO_DESCRIPTOR, "mainnet"), "mainnet", 0, 7);
     const script = OutScript.encode(Address(NETWORKS.mainnet).decode(address));
     const changeAddress = deriveAddress(
@@ -243,14 +242,17 @@ describe("wallet views on the demo history", () => {
     );
     const changeScript = OutScript.encode(Address(NETWORKS.mainnet).decode(changeAddress));
     let previous = DEMO_TXIDS.kraken;
+    const payments: Uint8Array[] = [];
     for (let i = 0; i < 51; i++) {
       const tx = new Tx({ allowUnknownInputs: true, allowUnknownOutputs: true, disableScriptCheck: true });
       tx.addInput({ txid: previous, index: 1 });
       tx.addOutput({ script, amount: 10_000n });
       tx.addOutput({ script: changeScript, amount: BigInt(1_000_000 - i * 10_000) });
       previous = tx.id;
-      backend.addToMempool(tx.unsignedTx);
+      payments.push(tx.unsignedTx);
     }
+    const demo = demoFixture();
+    const backend = fakeBackend({ ...demo, mempool: [...demo.mempool, ...payments] });
     const user = await openApp("#/home", () => backend);
     expect(shownLabels()).toHaveLength(25);
     expect(screen.queryByRole("link", { name: "Kraken withdrawal, July" })).toBeNull();

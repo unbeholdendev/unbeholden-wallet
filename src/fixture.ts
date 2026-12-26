@@ -126,12 +126,17 @@ const placed: [number, Uint8Array][] = [
   [30, strangerPaid],
 ];
 
-/** A fresh fake server holding the demo history, with two of its payments and a stranger's still in the mempool. */
-export function demoBackend() {
+/** The demo history, with two of its payments and a stranger's still in the mempool. */
+export function demoFixture() {
   const blocks: Uint8Array[][] = Array.from({ length: DEMO_TIP - START + 1 }, () => []);
   for (const [d, raw] of placed) blocks[daysAgo(d) - START]!.push(raw);
   blocks[DEMO_TIP - 2 - START]!.push(tom);
-  return fakeBackend({ startHeight: START, blocks, mempool: [rent, meridian, strangerPending] });
+  return { startHeight: START, blocks, mempool: [rent, meridian, strangerPending] };
+}
+
+/** A fresh fake server serving `demoFixture`. */
+export function demoBackend() {
+  return fakeBackend(demoFixture());
 }
 
 /** A locked vault holding the demo wallet, synced once, with its labels. */
