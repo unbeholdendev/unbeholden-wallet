@@ -49,7 +49,7 @@ the user's own node.
 1. As a node runner, I want to enter my Electrum server's `wss://` address, so that the wallet talks only to infrastructure I control. Or my own Esplora API's `https://` address, polled for new blocks since it cannot push.
 2. As a node runner, I want the wallet to remember my server address between sessions, so that I do not retype it every time.
 3. As a node runner, I want to see clearly whether I am connected, connecting, or disconnected, so that I can trust what I am looking at.
-4. As a node runner whose connection failed, I want to be told precisely why (certificate rejected, connection refused, timed out, responded but is not an Electrum server), so that I can fix the actual problem.
+4. As a node runner whose connection failed, I want to be told what the browser can tell (no connection, timed out, responded but is not an Electrum server) and how to find out the rest, so that I can fix the actual problem.
 5. As a node runner with a self-signed certificate, I want step-by-step guidance on making the browser accept it, so that I am not left with a silent failure.
 6. As a node runner, I want documented guidance on giving my node a certificate my browser trusts, so that I can reach it over wss://.
 7. As a privacy-conscious user, I want the app to refuse to work without my own server rather than quietly falling back to a public one, so that I never leak my addresses by accident.
@@ -187,7 +187,7 @@ the user's own node.
 - The interface covers: fetching the chain tip, subscribing to headers, fetching history, balances and unspent outputs for a batch of scripthashes, fetching a batch of transactions and the heights of their blocks, subscribing to scripthashes, fetching the mempool fee histogram, and broadcasting a raw transaction.
 - The v1 implementation is Electrum over WSS only. There is no default server, no bundled server list, and no instance operated by the project. The one exception is the demo build (`bun run build:demo`): the same app against a fake chain held in memory, served from its own origin, whose CSP allows connections only to its own origin.
 - Electrum JSON-RPC batching is used wherever more than one call of the same kind is needed. This is the primary sync performance lever and is a requirement, not an optimisation.
-- The connection screen classifies failures into distinct, actionable states: certificate rejected, connection refused, timed out, and connected-but-not-Electrum. Each has its own guidance. The guide covers the ways to give a home node a certificate the browser trusts, with no one way favoured.
+- The connection screen classifies failures into distinct, actionable states: no connection, timed out, and connected-but-not-Electrum. Each has its own guidance. A browser reports a rejected certificate and a closed port alike, and timing them does not tell them apart, so they are one state whose guidance has the user open the `https://` address in a tab, which does. The guide covers the ways to give a home node a certificate the browser trusts, with no one way favoured.
 
 ### Search and lookup
 

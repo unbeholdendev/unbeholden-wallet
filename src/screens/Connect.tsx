@@ -10,9 +10,8 @@ import { Guidance } from "./connect/Guidance";
 
 const breaks: Record<Failure, string> = {
   bridge: "container's link",
-  "certificate-rejected": "certificate",
   "mixed-content": "blocked by the browser",
-  refused: "refused",
+  "no-connection": "no connection",
   timeout: "no answer",
   "not-electrum": "not Electrum",
   "not-esplora": "not Esplora",
@@ -23,9 +22,8 @@ const breaks: Record<Failure, string> = {
 /** Each failure in one sentence, for where its guidance does not fit. */
 export const reasons: Record<Failure, string> = {
   bridge: "The container couldn't reach your Electrum server.",
-  "certificate-rejected": "The browser rejected its certificate.",
   "mixed-content": "This page can't open a plain ws:// or http:// connection.",
-  refused: "Nothing there accepted the connection.",
+  "no-connection": "The browser couldn't connect to it, and doesn't say why.",
   timeout: "It didn't answer within 10 seconds.",
   "not-electrum": "Something answered, but not an Electrum server.",
   "not-esplora": "Something answered, but not an Esplora API.",

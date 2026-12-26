@@ -22,19 +22,14 @@ export type ScriptBalance = { confirmed: number; unconfirmed: number };
 export type Unspent = { txid: string; vout: number; value: number; height: number | null };
 
 /**
- * The outcomes the connection screen has to tell apart. `mixed-content` is a
+ * The outcomes the connection screen has to tell apart. `no-connection` is a
+ * closed port, an untrusted certificate or an answer that is not a WebSocket:
+ * the browser does not say which. `mixed-content` is a
  * `ws://` or `http://` server asked for from an `https:` page, which the
  * browser refuses without trying. `cors` is an HTTP server that answered but
  * did not let this page read the answer.
  */
-export type ConnectionFailure =
-  | "certificate-rejected"
-  | "refused"
-  | "timeout"
-  | "not-electrum"
-  | "not-esplora"
-  | "cors"
-  | "mixed-content";
+export type ConnectionFailure = "no-connection" | "timeout" | "not-electrum" | "not-esplora" | "cors" | "mixed-content";
 
 export class ConnectionError extends Error {
   readonly failure: ConnectionFailure;

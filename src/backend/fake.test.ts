@@ -91,7 +91,7 @@ describe("scriptHash", () => {
 });
 
 describe("connecting", () => {
-  it.each(["certificate-rejected", "refused", "timeout", "not-electrum", "mixed-content"] as const)(
+  it.each(["no-connection", "timeout", "not-electrum", "mixed-content"] as const)(
     "reports a %s failure the user can act on",
     async (failure) => {
       const error = await fakeBackend({ failure })

@@ -16,7 +16,7 @@ function Url({ children }: { children: ReactNode }) {
 
 const certificate = (
   <p className="m-0">
-    To stop this happening on every device, give your server a certificate your browser trusts.{" "}
+    To avoid certificate warnings on every device, give your server a certificate your browser trusts.{" "}
     <a className={linkClass} href="#/guide">
       How to get one
     </a>
@@ -25,54 +25,8 @@ const certificate = (
 
 export function Guidance({ failure, url, message }: { failure: Failure | null; url: string; message: string }) {
   const h = hostText(url);
+  const secure = /^(wss|https):/.test(url);
   const guides: Record<Exclude<Failure, "invalid-url">, { title: string; body: ReactNode; more?: ReactNode }> = {
-    "certificate-rejected": {
-      title: "The browser rejected this server's certificate",
-      body: (
-        <>
-          <p className="m-0">
-            Your server at <span className="font-mono text-[0.86em]">{h}</span> answered, but with a certificate this
-            browser doesn't trust, usually because it's self-signed. WebSocket connections have no "proceed anyway"
-            button, so you accept the certificate once in an ordinary tab.
-          </p>
-          <Steps>
-            <li>
-              <div>
-                <b className="font-bold">Open the server's https address in a new tab.</b>
-                <br />
-                <Url>{httpsForm(url)}</Url>{" "}
-                <a
-                  className={`${buttonClass({ size: "sm" })} mt-1 align-middle`}
-                  href={httpsForm(url)}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  Open it <Icon name="ext" className="size-4" />
-                </a>
-              </div>
-            </li>
-            <li>
-              <div>
-                <b className="font-bold">Check the warning is about your own server, then accept it.</b> In Chrome
-                choose Advanced, then Proceed. In Firefox choose Advanced, then Accept the Risk and Continue. In Safari
-                choose Show Details, then visit this website.
-              </div>
-            </li>
-            <li>
-              <div>
-                <b className="font-bold">Expect a blank page or an error there.</b> That's normal. Close that tab.
-              </div>
-            </li>
-            <li>
-              <div>
-                <b className="font-bold">Come back here and choose Retry connection.</b>
-              </div>
-            </li>
-          </Steps>
-        </>
-      ),
-      more: certificate,
-    },
     "mixed-content": {
       title: "This page can't open a plain ws:// or http:// connection",
       body: (
@@ -104,14 +58,51 @@ export function Guidance({ failure, url, message }: { failure: Failure | null; u
         </>
       ),
     },
-    refused: {
-      title: `Nothing at ${h} accepted the connection`,
+    "no-connection": {
+      title: `The browser couldn't connect to ${h}`,
       body: (
         <>
           <p className="m-0">
-            The address was reached, or looked up, but no service took the connection. Check, in order:
+            {secure
+              ? "Browsers don't tell a page why, but an ordinary tab does. Often it's a self-signed certificate, which you accept once in that tab."
+              : "Browsers don't tell a page why. Check, in order:"}
           </p>
           <Steps>
+            {secure && (
+              <>
+                <li>
+                  <div>
+                    <b className="font-bold">Open the server's https address in a new tab.</b>
+                    <br />
+                    <Url>{httpsForm(url)}</Url>{" "}
+                    <a
+                      className={`${buttonClass({ size: "sm" })} mt-1 align-middle`}
+                      href={httpsForm(url)}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      Open it <Icon name="ext" className="size-4" />
+                    </a>
+                  </div>
+                </li>
+                <li>
+                  <div>
+                    <b className="font-bold">
+                      If it warns about the certificate, check the warning is about your own server, then accept it.
+                    </b>{" "}
+                    In Chrome choose Advanced, then Proceed. In Firefox choose Advanced, then Accept the Risk and
+                    Continue. In Safari choose Show Details, then visit this website. Expect a blank page or an error
+                    after that. Close that tab, come back here and choose Retry connection.
+                  </div>
+                </li>
+                <li>
+                  <div>
+                    <b className="font-bold">If there's no warning, or retrying doesn't help,</b> check the rest of this
+                    list.
+                  </div>
+                </li>
+              </>
+            )}
             <li>
               <div>
                 <b className="font-bold">The server is running</b> and has finished starting up.
@@ -141,23 +132,6 @@ export function Guidance({ failure, url, message }: { failure: Failure | null; u
                 doesn't forward the port.
               </div>
             </li>
-            {/^(wss|https):/.test(url) && (
-              <li>
-                <div>
-                  <b className="font-bold">A self-signed certificate can look exactly like this.</b> Open{" "}
-                  <Url>{httpsForm(url)}</Url> in a new tab, accept the warning if it's about your own server, then come
-                  back and retry.{" "}
-                  <a
-                    className={`${buttonClass({ size: "sm" })} mt-1 align-middle`}
-                    href={httpsForm(url)}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    Open it <Icon name="ext" className="size-4" />
-                  </a>
-                </div>
-              </li>
-            )}
           </Steps>
         </>
       ),

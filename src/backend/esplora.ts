@@ -11,7 +11,6 @@ import {
   verifyBroadcastTxid,
 } from "./backend";
 import type { ConnectionStatus, ElectrumBackend } from "./electrum";
-import { handshake } from "./handshake";
 
 /** How often it asks for a new tip, since HTTP cannot push one. */
 export const POLL_SECONDS = 30;
@@ -135,13 +134,7 @@ export function esploraBackend(
       () => true,
       () => false,
     );
-    if (opaque) return new ConnectionError("cors");
-    try {
-      (await handshake(base.replace(/^http/, "ws"), timeout)).close();
-    } catch (failure) {
-      if (failure instanceof ConnectionError && failure.failure !== "not-electrum") return failure;
-    }
-    return new ConnectionError("refused");
+    return new ConnectionError(opaque ? "cors" : "no-connection");
   }
 
   function connected(): void {

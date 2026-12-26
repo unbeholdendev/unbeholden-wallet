@@ -206,8 +206,7 @@ describe("onboarding", () => {
   });
 
   const guidance: [ConnectionFailure, RegExp][] = [
-    ["certificate-rejected", /The browser rejected this server's certificate/],
-    ["refused", /Nothing at node\.example\.ts\.net:50004 accepted the connection/],
+    ["no-connection", /The browser couldn't connect to node\.example\.ts\.net:50004/],
     ["timeout", /node\.example\.ts\.net:50004 didn't answer within 10 seconds/],
     ["not-electrum", /Something answered, but it's not an Electrum server/],
     ["mixed-content", /This page can't open a plain ws:\/\/ or http:\/\/ connection/],
@@ -223,7 +222,7 @@ describe("onboarding", () => {
     expect(await screen.findByRole("heading", { name: title })).toBeTruthy();
     for (const [other, otherTitle] of guidance)
       if (other !== failure) expect(screen.queryByRole("heading", { name: otherTitle })).toBeNull();
-    if (failure === "certificate-rejected" || failure === "refused")
+    if (failure === "no-connection")
       expect(screen.getByRole("link", { name: /Open it/ }).getAttribute("href")).toBe(
         "https://node.example.ts.net:50004/",
       );
@@ -232,12 +231,12 @@ describe("onboarding", () => {
   it("blames the container's link, not a certificate, when its own bridge fails", async () => {
     await existingVault({ server: "ws://localhost:3000/electrum" });
     location.hash = "#/connect";
-    const user = renderApp("certificate-rejected");
+    const user = renderApp("no-connection");
     await unlock(user);
     expect(
       await screen.findByRole("heading", { name: "The container couldn't reach your Electrum server" }),
     ).toBeTruthy();
-    expect(screen.queryByRole("heading", { name: /certificate/ })).toBeNull();
+    expect(screen.queryByRole("link", { name: /Open it/ })).toBeNull();
     expect(screen.getByText("ELECTRUM_TLS_CA_FILE")).toBeTruthy();
   });
 

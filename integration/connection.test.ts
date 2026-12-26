@@ -28,10 +28,10 @@ async function failure(url: string, timeout?: number) {
 }
 
 describe("a failed connection", () => {
-  it("is refused when nothing listens", async () => {
+  it("is no connection when nothing listens", async () => {
     const port = await listen(() => {});
     servers.pop()!.close();
-    expect(await failure(`ws://127.0.0.1:${port}`)).toBe("refused");
+    expect(await failure(`ws://127.0.0.1:${port}`)).toBe("no-connection");
   });
 
   it("times out when the host never answers", async () => {
@@ -57,11 +57,11 @@ describe("a failed connection", () => {
     expect(await failure(`ws://127.0.0.1:${port}`, 1_000)).toBe("not-electrum");
   });
 
-  it("is a rejected certificate against the self-signed wss port", async () => {
-    expect(await failure(ELECTRUM_WSS)).toBe("certificate-rejected");
+  it("is no connection against the self-signed wss port", async () => {
+    expect(await failure(ELECTRUM_WSS)).toBe("no-connection");
   });
 
-  it("is told apart from a refusal in a real browser too", async () => {
+  it("is no connection in a real browser too, for a rejected certificate and a closed port", async () => {
     const closed = await listen(() => {});
     servers.pop()!.close();
     const bundle = await build({
@@ -92,7 +92,7 @@ describe("a failed connection", () => {
         },
         [ELECTRUM_WSS, `ws://127.0.0.1:${closed}`],
       );
-      expect(failures).toEqual(["certificate-rejected", "refused"]);
+      expect(failures).toEqual(["no-connection", "no-connection"]);
     } finally {
       await browser.close();
     }

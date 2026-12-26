@@ -465,7 +465,7 @@ can move without a rewrite.
 ## Copy
 
 British English. No em-dashes. Say what happened and what to do next.
-"Your browser rejected this server's certificate", not "Connection error".
+"The browser couldn't connect to 192.168.1.20:50003", not "Connection error".
 The privacy sentence always names the sources: "This spends coins from three
 separate sources, permanently linking them: Kraken withdrawals, Bisq trade
 #4417 and Northwind payroll."

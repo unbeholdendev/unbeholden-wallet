@@ -173,20 +173,10 @@ describe("a connection that fails", () => {
     expect(await failure(esploraBackend(BASE, { fetch: silent }))).toBe("timeout");
   });
 
-  it("says the connection was refused when nothing at all is there", async () => {
-    vi.stubGlobal(
-      "WebSocket",
-      class {
-        onerror?: () => void;
-        constructor() {
-          setTimeout(() => this.onerror?.(), 0);
-        }
-        close() {}
-      },
-    );
+  it("says there was no connection when nothing at all is there", async () => {
     const nothing = async () => {
       throw new TypeError("Failed to fetch");
     };
-    expect(await failure(esploraBackend(BASE, { fetch: nothing }))).toBe("refused");
+    expect(await failure(esploraBackend(BASE, { fetch: nothing }))).toBe("no-connection");
   });
 });
