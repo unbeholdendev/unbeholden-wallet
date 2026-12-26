@@ -410,7 +410,7 @@ export function Send() {
           done={built.signed}
           onDone={(signed) => update({ built: { ...built, signed } })}
           partial={built.partial}
-          onPartial={(partial) => update({ built: { ...built, partial } })}
+          onPartial={(partial, signed) => update({ built: { ...built, partial, signed: signed ?? undefined } })}
         />
       )}
     </>

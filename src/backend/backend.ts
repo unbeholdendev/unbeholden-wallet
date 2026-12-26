@@ -110,7 +110,7 @@ export interface WalletBackend {
 
   feeHistogram(): Promise<FeeBucket[]>;
   /**
-   * @returns the txid of the broadcast transaction.
+   * @returns the locally computed txid after the server acknowledges it.
    * @throws {BroadcastError} carrying the node's reason when it rejects it.
    */
   broadcast(raw: Uint8Array): Promise<string>;
@@ -133,4 +133,10 @@ export function scriptHash(script: Uint8Array): string {
 export function txidOf(raw: Uint8Array): string {
   const tx = RawTx.decode(raw);
   return hex.encode(sha256x2(RawTx.encode({ ...tx, segwitFlag: false, witnesses: undefined })).reverse());
+}
+
+export function verifyBroadcastTxid(raw: Uint8Array, acknowledgement: unknown): string {
+  const txid = txidOf(raw);
+  if (acknowledgement !== txid) throw new Error("Could not verify the server's broadcast acknowledgement");
+  return txid;
 }

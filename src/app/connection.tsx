@@ -25,6 +25,8 @@ type ConnectionApi = {
   /** Resolves true once connected; a failure lands in `connection`. */
   connect(url: string): Promise<boolean>;
   disconnect(): void;
+  /** By txid, how many broadcasts no server has proved accepted or refused. Outlives a lock. */
+  unanswered: Map<string, number>;
 };
 
 const ConnectionContext = createContext<ConnectionApi | null>(null);
@@ -65,6 +67,7 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
   const [backend, setBackend] = useState<Observable | null>(null);
   const attempt = useRef(0);
   const current = useRef<Observable | null>(null);
+  const unanswered = useRef(new Map<string, number>()).current;
 
   const disconnect = useCallback(() => {
     attempt.current++;
@@ -137,7 +140,7 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
   useEffect(() => disconnect, [disconnect]);
 
   return (
-    <ConnectionContext.Provider value={{ connection, backend, connect, disconnect }}>
+    <ConnectionContext.Provider value={{ connection, backend, connect, disconnect, unanswered }}>
       {children}
     </ConnectionContext.Provider>
   );

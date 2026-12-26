@@ -238,6 +238,7 @@ describe("onboarding", () => {
       await screen.findByRole("heading", { name: "The container couldn't reach your Electrum server" }),
     ).toBeTruthy();
     expect(screen.queryByRole("heading", { name: /certificate/ })).toBeNull();
+    expect(screen.getByText("ELECTRUM_TLS_CA_FILE")).toBeTruthy();
   });
 
   it("shows the descriptor a zpub implies and presses for the backup", async () => {

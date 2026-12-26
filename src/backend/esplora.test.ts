@@ -131,6 +131,26 @@ describe("staying current without subscriptions", () => {
   });
 });
 
+describe("broadcasting through Esplora", () => {
+  const raw = payment(1);
+  const { id: txid } = Transaction.fromRaw(raw, PARSE);
+  const reason = "synthetic node rejection";
+
+  it.each([
+    { scenario: "matching txid", body: ` ${txid}\n`, status: 200, expected: txid },
+    { scenario: "unrelated txid", body: "ab".repeat(32), status: 200, error: /acknowledgement/i },
+    { scenario: "malformed body", body: "<html>OK</html>", status: 200, error: /acknowledgement/i },
+    { scenario: "empty body", body: "", status: 200, error: /acknowledgement/i },
+    { scenario: "node rejection", body: reason, status: 400, name: "BroadcastError", error: reason },
+    { scenario: "server failure", body: "Unavailable", status: 503, error: "503 from /tx: Unavailable" },
+  ])("handles $scenario", async ({ body, status, expected, name = "Error", error }) => {
+    const backend = esploraBackend(BASE, { fetch: async () => new Response(body, { status }) });
+    const broadcast = backend.broadcast(raw);
+    if (expected) await expect(broadcast).resolves.toBe(expected);
+    else await expect(broadcast).rejects.toMatchObject({ name, message: error });
+  });
+});
+
 describe("a connection that fails", () => {
   const unreachable = async (_: string, init?: RequestInit) => {
     if (init?.mode === "no-cors") return new Response(null, { status: 200 });

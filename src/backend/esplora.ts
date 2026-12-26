@@ -8,6 +8,7 @@ import {
   RefusedError,
   txidOf,
   type Unspent,
+  verifyBroadcastTxid,
 } from "./backend";
 import type { ConnectionStatus, ElectrumBackend } from "./electrum";
 import { handshake } from "./handshake";
@@ -297,8 +298,10 @@ export function esploraBackend(
     },
 
     async broadcast(raw) {
+      const sent = new Uint8Array(raw);
       try {
-        return await get("/tx", { method: "POST", body: hex.encode(raw) });
+        const acknowledgement = await get("/tx", { method: "POST", body: hex.encode(sent) });
+        return verifyBroadcastTxid(sent, acknowledgement);
       } catch (error) {
         if (error instanceof HttpError && error.status === 400) throw new BroadcastError(error.body);
         throw error;

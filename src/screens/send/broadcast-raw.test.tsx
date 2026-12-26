@@ -1,10 +1,10 @@
 import { hex } from "@scure/base";
 import { Transaction } from "@scure/btc-signer";
-import { cleanup, configure, render, screen } from "@testing-library/react";
+import { cleanup, configure, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../../App";
-import { BroadcastError, txidOf } from "../../backend/backend";
+import { BroadcastError, txidOf, verifyBroadcastTxid } from "../../backend/backend";
 import type { FakeBackend } from "../../backend/fake";
 import { saveSettings } from "../../core/wallets";
 import { DEMO_UNSENT, demoBackend, seedDemoVault } from "../../fixture";
@@ -89,6 +89,82 @@ describe("broadcasting a raw transaction", () => {
       `Your node refused this transaction. Its reason:${reason}`,
     );
     expect(location.hash).toBe(`#/broadcast/${DEMO_UNSENT}`);
+  });
+
+  it("does not call it refused when the server's answer proves nothing", async () => {
+    await seedDemoVault(PASSPHRASE, CHEAP, SERVER);
+    const user = await unlock(() => ({
+      ...demoBackend(),
+      broadcast: async (raw) => verifyBroadcastTxid(raw, "ab".repeat(32)),
+    }));
+    await search(user, DEMO_UNSENT);
+    await user.click(await screen.findByRole("button", { name: "Broadcast through your server" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("This transaction may have been sent");
+    expect(alert.textContent).not.toContain("refused");
+    expect(within(alert).getByRole("link").getAttribute("href")).toBe(`#/tx/${TXID}`);
+  });
+
+  it.each([
+    ["the last attempt may have gone through", new Error("No answer"), "bad-txns-inputs-missingorspent"],
+    ["the node already has it", null, "Transaction outputs already in utxo set"],
+  ])("does not call it refused when %s", async (_, first, reason) => {
+    await seedDemoVault(PASSPHRASE, CHEAP, SERVER);
+    const answers = [first, new BroadcastError(reason)].filter((e) => e !== null);
+    const user = await unlock(() => ({
+      ...demoBackend(),
+      broadcast: async () => Promise.reject(answers.shift()),
+    }));
+    await search(user, DEMO_UNSENT);
+    while (answers.length)
+      await user.click(await screen.findByRole("button", { name: "Broadcast through your server" }));
+    const alert = await screen.findByText(reason);
+    expect(alert.parentElement!.textContent).toContain("This transaction may have been sent");
+  });
+
+  it("still says it may have been sent after a look elsewhere and a lock", async () => {
+    await seedDemoVault(PASSPHRASE, CHEAP, SERVER);
+    const answers = [new Error("No answer"), new BroadcastError("bad-txns-inputs-missingorspent")];
+    const user = await unlock(() => ({
+      ...demoBackend(),
+      broadcast: async () => Promise.reject(answers.shift()),
+    }));
+    await search(user, DEMO_UNSENT);
+    await user.click(await screen.findByRole("button", { name: "Broadcast through your server" }));
+    await user.click(within(await screen.findByRole("alert")).getByRole("link", { name: "Look it up" }));
+    await screen.findByText("No transaction with this ID");
+    await user.click(screen.getByRole("button", { name: "Lock" }));
+    location.hash = `#/broadcast/${DEMO_UNSENT}`;
+    await user.type(await screen.findByLabelText("Passphrase"), PASSPHRASE);
+    await user.click(screen.getByRole("button", { name: "Unlock" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("This transaction may have been sent");
+    expect(screen.queryByText("Not broadcast")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Broadcast through your server" }));
+    const reason = await screen.findByText("bad-txns-inputs-missingorspent");
+    expect(reason.parentElement!.textContent).toContain("This transaction may have been sent");
+  });
+
+  it("keeps a retry's doubt when the attempt before it is refused late", async () => {
+    await seedDemoVault(PASSPHRASE, CHEAP, SERVER);
+    const attempts: ((error: Error) => void)[] = [];
+    const user = await unlock(() => ({
+      ...demoBackend(),
+      broadcast: () => new Promise((_, reject) => attempts.push(reject)),
+    }));
+    await search(user, DEMO_UNSENT);
+    await user.click(await screen.findByRole("button", { name: "Broadcast through your server" }));
+    await search(user, otherRaw());
+    await screen.findByText("Not broadcast");
+    await search(user, DEMO_UNSENT);
+    await screen.findByRole("alert");
+    await user.click(screen.getByRole("button", { name: "Broadcast through your server" }));
+    expect(attempts).toHaveLength(2);
+    attempts[0]!(new BroadcastError("min relay fee not met"));
+    await new Promise((settle) => setTimeout(settle, 50));
+    attempts[1]!(new Error("No answer"));
+    const reason = await screen.findByText("No answer");
+    expect(reason.parentElement!.textContent).toContain("This transaction may have been sent");
   });
 
   it("forgets a refusal when another transaction is opened", async () => {

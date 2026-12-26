@@ -1,3 +1,6 @@
+import { hex } from "@scure/base";
+import { Transaction } from "@scure/btc-signer";
+import { sha256x2 } from "@scure/btc-signer/utils.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type ConnectionError, NotFoundError } from "./backend";
 import { electrumBackend } from "./electrum";
@@ -126,6 +129,81 @@ describe("transaction RPC failures", () => {
         await expect(backend.transactions(["ab".repeat(32)])).rejects.toMatchObject(error);
         await expect(backend.transactions(["ab".repeat(32)])).rejects.not.toBeInstanceOf(NotFoundError);
       }
+    } finally {
+      backend.close();
+    }
+  });
+});
+
+describe("broadcasting through Electrum", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const tx = new Transaction({ allowUnknownOutputs: true });
+  tx.addOutput({ script: Uint8Array.of(0x51), amount: 1_000n });
+  tx.addInput({ txid: "11".repeat(32), index: 0, finalScriptWitness: [Uint8Array.of(1)] });
+  const raw = tx.toBytes(true, true);
+  const wtxid = hex.encode(sha256x2(raw).reverse());
+  const refused = (code: number, message: string) => ({ reply: { error: { code, message } }, refusal: true });
+  const unproven = (code: number, message: string) => ({ reply: { error: { code, message } } });
+
+  it.each<{
+    scenario: string;
+    reply: { result?: unknown; error?: { code: number; message: string } };
+    accepted?: boolean;
+    refusal?: boolean;
+  }>([
+    { scenario: "matching txid", reply: { result: tx.id }, accepted: true },
+    { scenario: "unrelated txid", reply: { result: "ab".repeat(32) } },
+    { scenario: "witness txid", reply: { result: wtxid } },
+    { scenario: "malformed string", reply: { result: "accepted" } },
+    { scenario: "non-string result", reply: { result: { txid: tx.id } } },
+    // https://github.com/cculianu/Fulcrum/blob/v2.1.3/src/Servers.cpp, and ElectrumX the same
+    {
+      scenario: "Fulcrum's refusal",
+      ...refused(1, "the transaction was rejected by network rules.\n\nmin relay fee not met\n"),
+    },
+    { scenario: "Fulcrum losing its node", ...unproven(-32603, "bitcoind request timed out") },
+    // https://github.com/romanz/electrs/blob/v0.11.0/src/electrum.rs
+    { scenario: "electrs' refusal", ...refused(2, "min relay fee not met") },
+    { scenario: "electrs losing its node", ...unproven(1, "failed to broadcast transaction") },
+    // https://github.com/kyuupichan/aiorpcX/blob/master/aiorpcx/session.py
+    { scenario: "ElectrumX timing out", ...unproven(-102, "server busy - request timed out") },
+    // https://github.com/Blockstream/electrs/blob/new-index/src/errors.rs
+    { scenario: "Blockstream's refusal", ...refused(2, "sendrawtransaction RPC error -26: min relay fee not met") },
+    { scenario: "Blockstream losing its node", ...unproven(2, "Daemon is unavailable: sendrawtransaction failed") },
+    // https://github.com/mempool/electrs/blob/mempool/src/daemon.rs
+    { scenario: "mempool's refusal", ...refused(-32603, 'sendrawtransaction RPC error: {"code":-26}') },
+  ])("handles $scenario", async ({ reply, accepted, refusal }) => {
+    vi.stubGlobal(
+      "WebSocket",
+      class {
+        onopen?: () => void;
+        onmessage?: (event: { data: string }) => void;
+        constructor() {
+          queueMicrotask(() => this.onopen?.());
+        }
+        send(text: string) {
+          const { id, method } = JSON.parse(text);
+          const response = {
+            "server.version": { result: ["Fulcrum 2.1.3", "1.4"] },
+            "blockchain.headers.subscribe": { result: { height: 1, hex: "00".repeat(80) } },
+            "blockchain.transaction.broadcast": reply,
+          }[method as string];
+          queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ id, ...response }) }));
+        }
+        close() {}
+      },
+    );
+    const backend = electrumBackend("wss://node.example", { timeout: 1000 });
+    await backend.connect();
+    try {
+      const broadcast = backend.broadcast(raw);
+      if (accepted) await expect(broadcast).resolves.toBe(tx.id);
+      else
+        await expect(broadcast).rejects.toMatchObject({
+          name: refusal ? "BroadcastError" : "Error",
+          message: reply.error?.message ?? expect.stringMatching(/acknowledgement/),
+        });
     } finally {
       backend.close();
     }

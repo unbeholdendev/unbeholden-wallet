@@ -18,6 +18,7 @@ import {
   parsePsbt,
   reviewPsbt,
 } from "../../wallet/psbt";
+import { BroadcastFailure, useBroadcast } from "./BroadcastFailure";
 import { download, ExportQr } from "./ExportQr";
 import { ScanBack } from "./ScanBack";
 import { Check, Recap } from "./SignReview";
@@ -65,7 +66,8 @@ export function SignFlow({
   onDone?: (raw: Uint8Array) => void;
   /** A multisig's signatures collected so far, to resume with. */
   partial?: Uint8Array | null;
-  onPartial?: (psbt: Uint8Array) => void;
+  /** `raw` is the finished transaction it still holds, null if the saved one was refused. */
+  onPartial?: (psbt: Uint8Array, raw: Uint8Array | null) => void;
   /** `built` was signed elsewhere, so there is nothing to match and the check stays up to broadcast. */
   external?: boolean;
 }) {
@@ -73,21 +75,33 @@ export function SignFlow({
   const snapshot = useWalletSnapshot();
   const session = useWalletSession();
   const { backend, connection } = useConnection();
-  const [stage, setStage] = useState<Stage>(done ? "verified" : "show");
-  const [raw, setRaw] = useState<Uint8Array | null>(done);
-  const [refusal, setRefusal] = useState<string | null>(null);
-  const [failure, setFailure] = useState<string | null>(null);
-  const [sending, setSending] = useState(false);
+  const { multi } = descriptor;
+  const [resumed] = useState(() => {
+    const errors: string[] = [];
+    const check = <T,>(read: () => T): T | null => {
+      try {
+        return read();
+      } catch (e) {
+        errors.push(`Saved signatures were refused: ${(e as Error).message}.`);
+        return null;
+      }
+    };
+    const raw = done && !external ? check(() => finaliseSigned(built, done)) : done;
+    const collected =
+      !raw && multi && partial ? check(() => collectSigned(built, partial, partial, multi.threshold)) : null;
+    return { raw, collected, error: errors[0] ?? null };
+  });
+  const [stage, setStage] = useState<Stage>(resumed.raw ? "verified" : resumed.error ? "scan" : "show");
+  const [raw, setRaw] = useState<Uint8Array | null>(resumed.raw);
+  const [refusal, setRefusal] = useState<string | null>(resumed.error);
+  const { txid, failure, sending, clear, send } = useBroadcast(raw);
   const review = useMemo(
     () => claimOutputs(reviewPsbt(built, descriptor, network), snapshot?.addresses),
     [built, descriptor, network, snapshot],
   );
   const inputCount = useMemo(() => parsePsbt(built).inputsLength, [built]);
 
-  const { multi } = descriptor;
-  const [collected, setCollected] = useState(() =>
-    multi && partial ? collectSigned(built, partial, partial, multi.threshold) : null,
-  );
+  const [collected, setCollected] = useState(resumed.collected);
   const toSign = collected?.psbt ?? built;
 
   const signed = (psbt: Uint8Array) => {
@@ -96,34 +110,29 @@ export function SignFlow({
       if (multi) {
         const next = collectSigned(built, toSign, psbt, multi.threshold);
         setRefusal(null);
-        if (!next.raw) return (setCollected(next), onPartial?.(next.psbt));
+        if (!next.raw) return (setCollected(next), onPartial?.(next.psbt, raw));
         final = next.raw;
       } else final = finaliseSigned(built, psbt);
       setRaw(final);
       onDone?.(final);
       setRefusal(null);
-      setFailure(null);
+      clear();
       setStage("verified");
     } catch (e) {
       setRefusal(`This PSBT was refused: ${(e as Error).message}.`);
     }
   };
 
-  const broadcast = async () => {
+  const broadcast = () => {
     if (!backend || !raw || !session) return;
-    setSending(true);
-    setFailure(null);
-    try {
+    void send(async () => {
       const txid = await backend.broadcast(raw);
       await session.addTransaction(raw);
       if (label) await session.setLabel("tx", txid, label);
       for (const [vout, o] of review.outputs.entries())
         if (o.address && names[o.address]) await session.setLabel("output", `${txid}:${vout}`, names[o.address]!);
       navigate(`/tx/${txid}`);
-    } catch (e) {
-      setFailure((e as Error).message);
-      setSending(false);
-    }
+    });
   };
 
   const at = STEPS.findIndex(([s]) => s === stage);
@@ -178,7 +187,11 @@ export function SignFlow({
           <div className="grid gap-4 @min-[900px]:col-span-2">
             <div className="flex items-baseline justify-between gap-3">
               <h2 className="text-md font-bold">Signed and checked</h2>
-              <Chip tone="ok">Ready to broadcast</Chip>
+              {failure && !failure.refused ? (
+                <Chip tone="warn">May have been sent</Chip>
+              ) : (
+                <Chip tone="ok">Ready to broadcast</Chip>
+              )}
             </div>
             <ul className="m-0 grid list-none gap-2.5 p-0">
               {[
@@ -207,12 +220,7 @@ export function SignFlow({
                 ? `Broadcasting sends the transaction to ${hostText(connection.url)} only. Your server relays it to the network.`
                 : "Not connected to your server, so there's nowhere to broadcast. Reconnect, then try again."}
             </p>
-            {failure && (
-              <div role="alert" className="grid gap-1.5 rounded-control bg-bad-tint px-3 py-2.5 text-sm text-bad">
-                <b className="font-bold">Your node refused this transaction. Its reason:</b>
-                <span className="font-mono text-[0.86em] break-words">{failure}</span>
-              </div>
-            )}
+            {failure && <BroadcastFailure failure={failure} txid={txid!} />}
             <div className="flex flex-wrap gap-2">
               <Button
                 variant="primary"

@@ -1,7 +1,8 @@
+import { schnorr, secp256k1 } from "@noble/curves/secp256k1.js";
 import { hex } from "@scure/base";
 import { HDKey } from "@scure/bip32";
-import { Address, OutScript, Transaction } from "@scure/btc-signer";
-import { equalBytes } from "@scure/btc-signer/utils.js";
+import { Address, OutScript, SigHash, Transaction } from "@scure/btc-signer";
+import { equalBytes, hash160, sha256 } from "@scure/btc-signer/utils.js";
 import { type Coin, outpoint } from "./coin";
 import { derivePayment } from "./derive";
 import { childPath, type Descriptor, type DescriptorKey, HARDENED } from "./descriptor";
@@ -239,20 +240,32 @@ export function collectSigned(
   const { ours, theirs } = matching(built, returned);
   if (theirs.isFinal) return { psbt: collected, signed: needed, needed, signers: [], raw: finalise(theirs, ours) };
   const all = parsePsbt(collected);
-  for (let i = 0; i < theirs.inputsLength; i++) {
-    if (theirs.getInput(i).partialSig?.some(([, sig]) => sig.at(-1) !== SIGHASH_ALL)) {
-      throw new Error(`Input ${i + 1} is signed so that whoever relays it could change where it pays`);
-    }
-  }
   try {
     all.combine(theirs);
   } catch {
     throw new Error("Its details differ from the signatures already collected");
   }
   const fingerprints = Array.from({ length: all.inputsLength }, (_, i) => {
-    const sigs = all.getInput(i).partialSig ?? [];
-    return (ours.getInput(i).bip32Derivation ?? [])
-      .filter(([key]) => sigs.some(([signer]) => equalBytes(signer, key)))
+    const { partialSig, finalScriptSig, finalScriptWitness } = all.getInput(i);
+    if (finalScriptSig?.length) throw invalidSignature(i);
+    const { witnessUtxo, witnessScript, bip32Derivation } = ours.getInput(i);
+    let keys: Uint8Array[];
+    if (finalScriptWitness) {
+      keys = verifyWitness(ours, i, finalScriptWitness);
+    } else {
+      const script = OutScript.decode(witnessScript!);
+      if (script.type !== "ms") throw invalidSignature(i);
+      const hash = ours.preimageWitnessV0(i, witnessScript!, SIGHASH_ALL, witnessUtxo!.amount);
+      keys = (partialSig ?? []).map(([key, sig]) => {
+        if (sig.at(-1) !== SIGHASH_ALL) throw unsafeSignature(i);
+        if (!script.pubkeys.some((pubkey) => equalBytes(pubkey, key)) || !verifyEcdsa(sig, hash, key)) {
+          throw invalidSignature(i);
+        }
+        return key;
+      });
+    }
+    return (bip32Derivation ?? [])
+      .filter(([key]) => keys.some((signer) => equalBytes(signer, key)))
       .map(([, der]) => der.fingerprint.toString(16).padStart(8, "0"));
   });
   const signed = Math.min(...fingerprints.map((f) => f.length));
@@ -362,7 +375,8 @@ function withWitnesses(ours: Transaction, raw: Uint8Array): Transaction {
   if (!equalBytes(tx.unsignedTx, ours.unsignedTx)) throw new Error("The signed transaction isn't the one built");
   const theirs = ours.clone();
   for (let i = 0; i < tx.inputsLength; i++) {
-    const witness = tx.getInput(i).finalScriptWitness;
+    const { finalScriptSig, finalScriptWitness: witness } = tx.getInput(i);
+    if (finalScriptSig?.length) throw invalidSignature(i);
     if (witness?.length) theirs.updateInput(i, { finalScriptWitness: witness }, true);
   }
   return theirs;
@@ -376,12 +390,54 @@ function finalise(theirs: Transaction, ours: Transaction): Uint8Array {
     } catch {
       throw new Error(`Input ${i + 1} isn't signed`);
     }
-    const type = OutScript.decode(ours.getInput(i).witnessUtxo!.script).type;
-    if (!signsEverything(theirs.getInput(i).finalScriptWitness!, type)) {
-      throw new Error(`Input ${i + 1} is signed so that whoever relays it could change where it pays`);
-    }
+    const { finalScriptSig, finalScriptWitness } = theirs.getInput(i);
+    if (finalScriptSig?.length) throw invalidSignature(i);
+    verifyWitness(ours, i, finalScriptWitness ?? []);
   }
   return theirs.extract();
+}
+
+const invalidSignature = (i: number) => new Error(`Input ${i + 1} has an invalid signature`);
+const unsafeSignature = (i: number) =>
+  new Error(`Input ${i + 1} is signed so that whoever relays it could change where it pays`);
+
+function verifyEcdsa(sig: Uint8Array, hash: Uint8Array, key: Uint8Array): boolean {
+  return secp256k1.verify(sig.subarray(0, -1), hash, key, { prehash: false, format: "der", lowS: true });
+}
+
+function verifyWitness(tx: Transaction, i: number, witness: Uint8Array[]): Uint8Array[] {
+  const { script, amount } = tx.getInput(i).witnessUtxo!;
+  const output = OutScript.decode(script);
+  if (!signsEverything(witness, output.type)) throw unsafeSignature(i);
+  const [sig, key] = witness;
+  if (output.type === "tr") {
+    const prevouts = Array.from({ length: tx.inputsLength }, (_, index) => tx.getInput(index).witnessUtxo!);
+    const hash = tx.preimageWitnessV1(
+      i,
+      prevouts.map((utxo) => utxo.script),
+      sig!.length === 64 ? SigHash.DEFAULT : SIGHASH_ALL,
+      prevouts.map((utxo) => utxo.amount),
+    );
+    if (schnorr.verify(sig!.subarray(0, 64), hash, output.pubkey)) return [output.pubkey];
+  } else if (output.type === "wpkh" && key!.length === 33 && equalBytes(hash160(key!), output.hash)) {
+    const scriptCode = OutScript.encode({ type: "pkh", hash: output.hash });
+    if (verifyEcdsa(sig!, tx.preimageWitnessV0(i, scriptCode, SIGHASH_ALL, amount), key!)) return [key!];
+  } else if (output.type === "wsh") {
+    const witnessScript = witness.at(-1)!;
+    if (sig!.length || !equalBytes(sha256(witnessScript), output.hash)) throw invalidSignature(i);
+    const multi = OutScript.decode(witnessScript);
+    if (multi.type !== "ms" || witness.length !== multi.m + 2) throw invalidSignature(i);
+    const hash = tx.preimageWitnessV0(i, witnessScript, SIGHASH_ALL, amount);
+    const keys: Uint8Array[] = [];
+    let next = 0;
+    for (const signature of witness.slice(1, -1)) {
+      while (next < multi.pubkeys.length && !verifyEcdsa(signature, hash, multi.pubkeys[next]!)) next++;
+      if (next === multi.pubkeys.length) throw invalidSignature(i);
+      keys.push(multi.pubkeys[next++]!);
+    }
+    return keys;
+  }
+  throw invalidSignature(i);
 }
 
 function signsEverything(witness: Uint8Array[], type: string): boolean {
@@ -390,7 +446,6 @@ function signsEverything(witness: Uint8Array[], type: string): boolean {
   if (type === "tr") {
     return witness.length === 1 && (sig.length === 64 || (sig.length === 65 && sig[64] === SIGHASH_ALL));
   }
-  // The empty item CHECKMULTISIG pops, the signatures, then the script.
   if (type === "wsh") return witness.length > 2 && witness.slice(1, -1).every((s) => s.at(-1) === SIGHASH_ALL);
   return witness.length === 2 && sig.at(-1) === SIGHASH_ALL;
 }

@@ -5,11 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { address, BIP84, LARGE, MULTISIG, script, signPsbt } from "../../../scripts/regtest/fixture";
 import { App } from "../../App";
 import { type FakeBackend, type Fixture, fakeBackend } from "../../backend/fake";
-import { createWallet } from "../../core/wallets";
+import { loadSend, saveSend } from "../../core/send";
+import { createWallet, listWallets } from "../../core/wallets";
 import { bbqrParts } from "../../transport/bbqr";
 import { psbtUrEncoder } from "../../transport/ur";
 import { btcParts, groupSats } from "../../ui/amount";
-import { createVault, destroyVault } from "../../vault/vault";
+import { createVault, destroyVault, unlockVault } from "../../vault/vault";
 
 const camera = vi.hoisted(() => ({ frames: [] as string[] }));
 vi.mock("../../transport/qr", async (original) => ({
@@ -547,6 +548,50 @@ describe("signing and broadcasting", () => {
     expect(await screen.findByText("Signed and checked")).toBeTruthy();
   });
 
+  it("remembers a broadcast left unanswered, through a rescan too", async () => {
+    const user = await start("#/send");
+    const psbt = signPsbt(await builtPsbt(user), BIP84);
+    await upload(user, psbt);
+    let fail!: (error: Error) => void;
+    backends.at(-1)!.broadcast = () =>
+      new Promise((_, reject) => {
+        fail = reject;
+      });
+    await user.click(await screen.findByRole("button", { name: "Broadcast through your server" }));
+    location.hash = "#/coins";
+    await screen.findByRole("heading", { name: "Coins" });
+    fail(new Error("The server didn't answer in time"));
+    location.hash = "#/send";
+    expect((await screen.findByRole("alert")).textContent).toContain("This transaction may have been sent");
+    expect(screen.queryByText("Ready to broadcast")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Scan back" }));
+    await upload(user, psbt);
+    expect((await screen.findByRole("alert")).textContent).toContain("This transaction may have been sent");
+  });
+
+  it("rechecks the signatures of a saved send before showing it as ready", async () => {
+    const user = await start("#/send");
+    const built = await builtPsbt(user);
+    await user.click(screen.getByRole("button", { name: "Lock" }));
+    const vault = await unlockVault(PASSPHRASE);
+    const [wallet] = await listWallets(vault);
+    const draft = (await loadSend(vault, wallet!.id))!;
+    const tx = Transaction.fromPSBT(signPsbt(built, BIP84));
+    tx.finalize();
+    const witness = tx.getInput(0).finalScriptWitness!;
+    witness[0]![10] = witness[0]![10]! ^ 1;
+    tx.updateInput(0, { finalScriptWitness: witness }, true);
+    draft.built!.signed = tx.extract();
+    await saveSend(vault, wallet!.id, draft);
+    vault.lock();
+
+    await user.type(await screen.findByLabelText("Passphrase"), PASSPHRASE);
+    await user.click(screen.getByRole("button", { name: "Unlock" }));
+    expect(await screen.findByText(/Input 1 has an invalid signature/)).toBeTruthy();
+    expect(screen.queryByText("Ready to broadcast")).toBeNull();
+  });
+
   it("forgets a saved send once its coins are spent elsewhere", async () => {
     const user = await start("#/send");
     await builtPsbt(user);
@@ -844,5 +889,62 @@ describe("a 2-of-3 multisig wallet", () => {
     expect(await screen.findByText("Signed and checked")).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Broadcast through your server" }));
     expect(await screen.findByText(Transaction.fromPSBT(built).id)).toBeTruthy();
+  });
+
+  it("keeps a saved draft's good signatures when its finished transaction is refused", async () => {
+    const user = await start("#/send", [], MULTISIG.text);
+    await payTo(user, PAYEE, "0.001");
+    await user.click(screen.getByRole("button", { name: "Review and sign" }));
+    await user.click(await screen.findByRole("button", { name: "Signed it, scan it back" }));
+    await user.click(screen.getByRole("button", { name: "Lock" }));
+    const vault = await unlockVault(PASSPHRASE);
+    const [wallet] = await listWallets(vault);
+    const draft = (await loadSend(vault, wallet!.id))!;
+    const built = draft.built!.psbt;
+    draft.built!.partial = signPsbt(built, MULTISIG.cosigners[2]!);
+    const tx = Transaction.fromPSBT(signPsbt(draft.built!.partial, MULTISIG.cosigners[0]!));
+    tx.finalize();
+    const witness = tx.getInput(0).finalScriptWitness!;
+    witness[1]![10] = witness[1]![10]! ^ 1;
+    tx.updateInput(0, { finalScriptWitness: witness }, true);
+    draft.built!.signed = tx.extract();
+    await saveSend(vault, wallet!.id, draft);
+    vault.lock();
+
+    await user.type(await screen.findByLabelText("Passphrase"), PASSPHRASE);
+    await user.click(screen.getByRole("button", { name: "Unlock" }));
+    expect(await screen.findByText(/Saved signatures were refused: Input 1 has an invalid signature/)).toBeTruthy();
+    expect(screen.getByText(new RegExp(`^1 of 2 signatures so far, from ${c}`))).toBeTruthy();
+    await upload(user, signPsbt(built, MULTISIG.cosigners[0]!));
+    expect(await screen.findByText("Signed and checked")).toBeTruthy();
+  });
+
+  it("keeps a saved draft's finished transaction when a cosigner is scanned again", async () => {
+    const user = await start("#/send", [], MULTISIG.text);
+    await payTo(user, PAYEE, "0.001");
+    await user.click(screen.getByRole("button", { name: "Review and sign" }));
+    await user.click(await screen.findByRole("button", { name: "Signed it, scan it back" }));
+    await user.click(screen.getByRole("button", { name: "Lock" }));
+    const vault = await unlockVault(PASSPHRASE);
+    const [wallet] = await listWallets(vault);
+    const draft = (await loadSend(vault, wallet!.id))!;
+    const built = draft.built!.psbt;
+    const tx = Transaction.fromPSBT(signPsbt(signPsbt(built, MULTISIG.cosigners[2]!), MULTISIG.cosigners[0]!));
+    tx.finalize();
+    draft.built!.signed = tx.extract();
+    await saveSend(vault, wallet!.id, draft);
+    vault.lock();
+
+    const unlock = async () => {
+      await user.type(await screen.findByLabelText("Passphrase"), PASSPHRASE);
+      await user.click(screen.getByRole("button", { name: "Unlock" }));
+      expect(await screen.findByText("Signed and checked")).toBeTruthy();
+    };
+    await unlock();
+    await user.click(screen.getByRole("button", { name: "Scan back" }));
+    await upload(user, signPsbt(built, MULTISIG.cosigners[0]!));
+    expect(await screen.findByText(/^1 of 2 signatures so far/)).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Lock" }));
+    await unlock();
   });
 });

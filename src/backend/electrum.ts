@@ -12,6 +12,7 @@ import {
   txidOf,
   type Unspent,
   type Unsubscribe,
+  verifyBroadcastTxid,
   type WalletBackend,
 } from "./backend";
 import { handshake } from "./handshake";
@@ -41,6 +42,15 @@ const MAX_BACKOFF = 30_000;
 // https://en.bitcoin.it/wiki/Script#Constants
 const OP_RETURN = 0x6a;
 const COINBASE = "00".repeat(32);
+// How a server passes on its node's refusal. Any other error may follow the node taking the transaction.
+// https://github.com/cculianu/Fulcrum/blob/v2.1.3/src/Servers.cpp, and ElectrumX the same
+// https://github.com/mempool/electrs/blob/mempool/src/daemon.rs
+const REFUSED = /rejected by network rules|^sendrawtransaction RPC error/;
+// https://github.com/romanz/electrs/blob/v0.11.0/src/electrum.rs
+const NODE_ERROR = 2;
+// Blockstream's electrs gives the same code when it lost its node.
+// https://github.com/Blockstream/electrs/blob/new-index/src/errors.rs
+const NODE_LOST = /^Daemon is /;
 
 class RpcError extends Error {
   readonly code: number;
@@ -395,11 +405,15 @@ export function electrumBackend(url: string, { timeout = 10_000 } = {}): Electru
     },
 
     async broadcast(raw) {
+      const sent = new Uint8Array(raw);
       try {
-        return (await call("blockchain.transaction.broadcast", hex.encode(raw))) as string;
+        const acknowledgement = await call("blockchain.transaction.broadcast", hex.encode(sent));
+        return verifyBroadcastTxid(sent, acknowledgement);
       } catch (error) {
-        if (error instanceof RpcError) throw new BroadcastError(error.message);
-        throw error;
+        if (!(error instanceof RpcError)) throw error;
+        const { code, message } = error;
+        const refused = REFUSED.test(message) || (code === NODE_ERROR && !NODE_LOST.test(message));
+        throw refused ? new BroadcastError(message) : error;
       }
     },
   };

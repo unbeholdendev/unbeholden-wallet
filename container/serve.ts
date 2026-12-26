@@ -1,5 +1,7 @@
+import { readFileSync } from "node:fs";
 import { isIP } from "node:net";
 import { normalize } from "node:path";
+import { checkServerIdentity } from "node:tls";
 import type { ServerWebSocket, Socket } from "bun";
 
 const root = process.env.ROOT ?? "dist";
@@ -8,6 +10,13 @@ const port = Number(process.env.PORT ?? 8080);
 const electrum = process.env.ELECTRUM?.match(/^(?:(tcp|ssl):\/\/)?(.+):(\d+)$/);
 if (process.env.ELECTRUM && !electrum)
   throw new Error("ELECTRUM must be host:port, tcp://host:port or ssl://host:port");
+const electrumHost = electrum?.[2]?.replace(/^\[(.*)\]$/, "$1");
+const caFile = process.env.ELECTRUM_TLS_CA_FILE;
+const electrumTls = electrum?.[1] === "ssl" && {
+  rejectUnauthorized: true,
+  serverName: isIP(electrumHost!) ? undefined : electrumHost,
+  ca: caFile ? readFileSync(caFile) : undefined,
+};
 const allowedHosts = new Set([
   "localhost",
   ...(process.env.ALLOWED_HOSTS ?? "").split(",").map((name) => name.trim().toLowerCase()),
@@ -30,21 +39,54 @@ async function bridge(req: Request, server: Bun.Server<Link>) {
   const ws: Link["ws"] = {};
   const decoder = new TextDecoder();
   let rest = "";
-  const tcp = await Bun.connect({
-    hostname: electrum![2]!,
-    port: Number(electrum![3]),
-    // Electrum servers mostly use self-signed certificates, which clients accept without a CA.
-    tls: electrum![1] === "ssl" && { rejectUnauthorized: false },
-    socket: {
-      data(_, chunk) {
-        const lines = (rest + decoder.decode(chunk, { stream: true })).split("\n");
-        rest = lines.pop()!;
-        for (const line of lines) if (line.trim()) ws.current?.send(line);
+  let handshakeTimer: ReturnType<typeof setTimeout> | undefined;
+  const tcp = await new Promise<Socket>((resolve, reject) => {
+    Bun.connect({
+      hostname: electrumHost!,
+      port: Number(electrum![3]),
+      tls: electrumTls,
+      socket: {
+        open(socket) {
+          if (!electrumTls) {
+            resolve(socket);
+            return;
+          }
+          handshakeTimer = setTimeout(() => {
+            reject(new Error("Electrum TLS handshake timed out"));
+            socket.terminate();
+          }, 5000);
+        },
+        handshake(socket, success, authorizationError) {
+          const error =
+            !success || !socket.authorized
+              ? (authorizationError ?? new Error("Electrum TLS handshake failed"))
+              : checkServerIdentity(electrumHost!, socket.getPeerCertificate());
+          if (error) {
+            reject(error);
+            socket.terminate();
+            return;
+          }
+          resolve(socket);
+        },
+        data(_, chunk) {
+          const lines = (rest + decoder.decode(chunk, { stream: true })).split("\n");
+          rest = lines.pop()!;
+          for (const line of lines) if (line.trim()) ws.current?.send(line);
+        },
+        close(_, error) {
+          reject(error ?? new Error("Electrum closed the connection"));
+          ws.current?.close();
+        },
+        error(socket, error) {
+          reject(error);
+          socket.terminate();
+          ws.current?.close();
+        },
       },
-      close: () => ws.current?.close(),
-      error: () => ws.current?.close(),
-    },
-  }).catch((error) => (log("electrum unreachable", { message: String(error?.message ?? error) }), null));
+    }).catch(reject);
+  })
+    .finally(() => clearTimeout(handshakeTimer))
+    .catch((error) => (log("electrum unreachable", { message: String(error?.message ?? error) }), null));
   if (!tcp) return new Response("Electrum server unreachable", { status: 502, headers });
   if (server.upgrade(req, { data: { tcp, ws } })) return undefined;
   tcp.end();

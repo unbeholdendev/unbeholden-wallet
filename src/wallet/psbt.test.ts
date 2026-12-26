@@ -247,6 +247,14 @@ describe.each(wallets)("a $name wallet", (wallet) => {
     expect(hex.encode(finaliseSigned(psbt, tx.extract()))).toBe(hex.encode(tx.extract()));
   });
 
+  it("refuses a finished transaction with a script signature", () => {
+    const { psbt } = build();
+    const tx = Transaction.fromPSBT(signed(psbt, wallet.root));
+    tx.finalize();
+    tx.updateInput(1, { finalScriptSig: Uint8Array.of(0x51) }, true);
+    expect(() => finaliseSigned(psbt, tx.extract())).toThrow("Input 2 has an invalid signature");
+  });
+
   it("refuses a finished transaction that is not the one built", () => {
     const { psbt } = build();
     const tx = Transaction.fromPSBT(signed(psbt, wallet.root));
@@ -291,6 +299,20 @@ describe.each(wallets)("a $name wallet", (wallet) => {
       expect(() => finaliseSigned(psbt, tx.toPSBT())).toThrow(/Input 1 is signed so that whoever relays it/);
       tx.finalize();
       expect(() => finaliseSigned(psbt, tx.toPSBT())).toThrow(/Input 1 is signed so that whoever relays it/);
+    }
+  });
+
+  it.each(["PSBT", "raw transaction"])("refuses a signature for a different input in a finalised %s", (format) => {
+    const { psbt } = build();
+    const tx = Transaction.fromPSBT(signed(psbt, wallet.root));
+    tx.finalize();
+    const witness = tx.getInput(0).finalScriptWitness!;
+    witness[0] = tx.getInput(1).finalScriptWitness![0]!;
+    tx.updateInput(0, { finalScriptWitness: witness }, true);
+    const returned = format === "PSBT" ? tx.toPSBT() : tx.extract();
+    expect(() => finaliseSigned(psbt, returned)).toThrow("Input 1 has an invalid signature");
+    if (format === "PSBT") {
+      expect(() => finaliseExternal(returned, wallet.coins)).toThrow("Input 1 has an invalid signature");
     }
   });
 
@@ -453,6 +475,45 @@ describe("a 2-of-3 multisig wallet", () => {
     expect(reviewPsbt(built, descriptor, "regtest").vsize - final.vsize).toBeGreaterThanOrEqual(0);
     expect(reviewPsbt(built, descriptor, "regtest").vsize - final.vsize).toBeLessThanOrEqual(1);
   });
+
+  it("refuses to count a cosigner signature for a different input", () => {
+    const built = build();
+    const tx = parsePsbt(regtest.signPsbt(built, cosigners[0]!));
+    const [key] = tx.getInput(0).partialSig![0]!;
+    const [, signature] = tx.getInput(1).partialSig![0]!;
+    const returned = Transaction.fromRaw(tx.unsignedTx);
+    returned.updateInput(0, { partialSig: [[key, signature]] }, true);
+    expect(() => collectSigned(built, built, returned.toPSBT(), 2)).toThrow("Input 1 has an invalid signature");
+  });
+
+  it("refuses a finalised multisig witness with signatures in the wrong order", () => {
+    const built = build();
+    const tx = parsePsbt(regtest.signPsbt(regtest.signPsbt(built, cosigners[0]!), cosigners[1]!));
+    tx.finalize();
+    const witness = tx.getInput(0).finalScriptWitness!;
+    [witness[1], witness[2]] = [witness[2]!, witness[1]!];
+    tx.updateInput(0, { finalScriptWitness: witness }, true);
+    expect(() => collectSigned(built, built, tx.toPSBT(), 2)).toThrow("Input 1 has an invalid signature");
+  });
+
+  it.each([true, false])(
+    "refuses a script signature on one input of an unfinished PSBT, witness too: %s",
+    (witness) => {
+      const built = build();
+      const one = regtest.signPsbt(built, cosigners[0]!);
+      const both = parsePsbt(regtest.signPsbt(one, cosigners[1]!));
+      both.finalizeIdx(0);
+      const { finalScriptWitness } = both.getInput(0);
+      const returned = Transaction.fromRaw(both.unsignedTx);
+      returned.updateInput(
+        0,
+        { finalScriptSig: Uint8Array.of(0x51), ...(witness && { finalScriptWitness: finalScriptWitness! }) },
+        true,
+      );
+      returned.updateInput(1, { partialSig: parsePsbt(one).getInput(1).partialSig }, true);
+      expect(() => collectSigned(built, built, returned.toPSBT(), 2)).toThrow("Input 1 has an invalid signature");
+    },
+  );
 
   it("collects trimmed cosigner PSBTs using the original input data", () => {
     const built = build();

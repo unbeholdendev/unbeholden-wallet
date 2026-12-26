@@ -71,7 +71,30 @@ Start the container with `ALLOWED_HOSTS=wallet.example.com`. Caddy gets the cert
 
 ### An SSL port
 
-Use `ELECTRUM=ssl://host:port`.
+Set `ELECTRUM=ssl://host:port`. Use a DNS name or IP address listed on the
+certificate. An IP address must be among its subject alternative names. The
+container checks the certificate before it opens the WebSocket.
+
+For a self-signed certificate, copy the server's public certificate in PEM
+format to `electrum.pem` next to `compose.yaml`. For a private CA, copy the CA
+certificate instead. The container then trusts only that file and not the public
+CAs. Make the file readable by the container and add `compose.override.yaml`
+with the mount and environment variable.
+
+```yaml
+services:
+  wallet:
+    environment:
+      ELECTRUM_TLS_CA_FILE: /etc/electrum/trust.pem
+    volumes:
+      - ./electrum.pem:/etc/electrum/trust.pem:ro
+```
+
+Start the wallet with the name and port of your Electrum server.
+
+```sh
+ELECTRUM=ssl://node.example.com:50002 docker compose up -d
+```
 
 ### Without the container in between
 

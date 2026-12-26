@@ -80,6 +80,11 @@ port, and the wallet offers
 ELECTRUM=192.168.1.20:50001 docker compose up -d
 ```
 
+For TLS, set `ELECTRUM=ssl://host:port` and use a hostname or IP address on the
+server's certificate. For a self-signed certificate, mount its PEM file
+read-only and set `ELECTRUM_TLS_CA_FILE` to the path inside the container.
+See the [Compose example](https://wallet.unbeholden.dev/self-hosting.html#an-ssl-port).
+
 The image is `ghcr.io/unbeholdendev/unbeholden-wallet`, tagged `latest` and
 with each release's version. Set `TAG=<version>` to stay on a version you've
 checked. Update with `docker compose pull && docker compose up -d`.

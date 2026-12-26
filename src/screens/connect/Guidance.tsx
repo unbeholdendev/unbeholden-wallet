@@ -217,6 +217,14 @@ export function Guidance({ failure, url, message }: { failure: Failure | null; u
             </li>
             <li>
               <div>
+                <b className="font-bold">The container trusts an SSL port's certificate.</b> It must name the host in{" "}
+                <span className="font-mono text-[0.86em]">ELECTRUM</span>, and a self-signed one must be mounted and
+                named in <span className="font-mono text-[0.86em]">ELECTRUM_TLS_CA_FILE</span>. The container's log says
+                what was wrong with it.
+              </div>
+            </li>
+            <li>
+              <div>
                 <b className="font-bold">Restart the container, then choose Retry connection.</b>
               </div>
             </li>
